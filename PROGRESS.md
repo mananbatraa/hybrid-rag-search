@@ -39,9 +39,43 @@ Sandbox notes: Hugging Face and the BEIR download host are blocked here, so real
 benchmarks only run in CI. The Dockerfile cannot be built in the sandbox (package downloads), CI
 builds it.
 
-Next steps:
+Next steps (superseded by run 2 below):
 - Try `BAAI/bge-reranker-base` and a smaller rerank_top_n; report rerank latency vs gain.
 - Harder handbook queries / longer multi-section docs so chunking choices matter more
   (currently most docs fit in one or two chunks and BM25 is near ceiling).
 - Query-time metadata filters, streaming `/answer` (SSE), and a retrieval cache.
 - Per-query error analysis output (which queries each config wins/loses).
+
+## Run 2 - Dec 5, 4:40 PM (Phoenix)
+
+Done:
+- Query-time metadata filters (`retrieval/filters.py`): doc-id allow-list, equality / any-of
+  (list-valued fields match any element), numeric ranges; AND across conditions. Applied as
+  pre-filters in BM25 (allow predicate), the in-memory store (mask before top-k) and Qdrant (native
+  payload filter, metadata stored in the point payload). Exposed on `/search`, `/answer`,
+  `/answer/stream` (`filter` body field, 422 on invalid filters) and the CLI (`--filter k=v`,
+  `k>=n`, `doc_id=x`). In-memory vector metadata is persisted; indexes saved before this run load
+  with metadata backfilled from chunks. A Qdrant collection created before this run needs a
+  re-ingest for metadata filters (doc-id filters work either way).
+- Markdown front matter (`key: value`, inline lists) becomes document metadata on directory ingest,
+  plus `source` and `folder`.
+- Streaming answers: `ClaudeLLM.stream` (beta messages stream, adaptive thinking, server-side
+  fallbacks), `AnswerGenerator.stream` events (sources, deltas, done with validated citations),
+  `POST /answer/stream` as SSE with `error` events, `hybrid-rag ask --stream`.
+- Search cache: thread-safe LRU keyed by (index generation, query, k, config, filter); results
+  copied in and out; `RAG_CACHE_SIZE` (default 256, 0 disables); hit/miss counts in `/stats`.
+- Per-query error analysis: `eval --compare "Hybrid (RRF)" BM25 Dense` (wins/losses/ties and
+  largest swings) and `--per-query out.jsonl`; wired into the CI eval job.
+- Smoke test also checks a filtered search through the API against Qdrant and `/answer/stream`.
+
+Test status: 190 passed, 3 skipped locally (2 real-model tests need Hugging Face; the Qdrant server
+test passed locally against a Qdrant 1.20.3 container, including a payload-filter check). The
+property test checks that Qdrant's filter translation selects exactly what the reference predicate
+does. `scripts/smoke_api.py` passed against the API backed by a real Qdrant. ruff, ruff format and
+mypy --strict clean.
+
+Next steps (four runs left; Dec 6 10:40 PM is the slot's final polish run):
+- Try `BAAI/bge-reranker-base` (CI eval) and a smaller `rerank_top_n`; report latency vs gain.
+- Harder handbook split with longer multi-section docs and front-matter metadata, so chunking and
+  filters show up in the benchmark.
+- Cache benchmark (cold vs warm latency with real models), final README polish.

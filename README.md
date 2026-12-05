@@ -6,7 +6,9 @@ A retrieval-augmented search service built around **retrieval quality and measur
 BM25 and dense embeddings fused with **reciprocal rank fusion**, optional **cross-encoder
 reranking**, **Qdrant** as the vector store, a **FastAPI** search API, grounded answers from
 **Claude** with **verifiable, span-level citations**, and an **evaluation harness** (recall@k,
-MRR, nDCG, LLM-judged faithfulness) that produces the tables below.
+MRR, nDCG, LLM-judged faithfulness, per-query error analysis) that produces the tables below.
+Query-time **metadata filters** run inside both retrievers, answers can **stream over SSE**, and
+repeated searches hit an index-versioned **LRU cache**.
 
 The BM25 index, chunkers, fusion, metrics and citation handling are implemented from scratch;
 models (fastembed ONNX embeddings and cross-encoders), the vector database and the LLM sit behind
@@ -35,12 +37,14 @@ flowchart LR
     C --> S[(Chunk store<br/>chunks.jsonl)]
   end
   subgraph Query
-    Q[Query] --> B2[BM25 top-50]
-    Q --> V2[Dense top-50]
+    Q[Query + metadata filter] --> K{LRU cache<br/>keyed by index generation}
+    K -->|miss| B2[BM25 top-50<br/>pre-filtered]
+    K -->|miss| V2[Dense top-50<br/>Qdrant payload filter]
     B2 --> F[Reciprocal rank fusion]
     V2 --> F
     F --> R[Cross-encoder rerank<br/>top-30, optional]
     R --> H[Hits with per-retriever ranks]
+    K -->|hit| H
     H --> L[Claude: answer with numbered sources]
     L --> P[Citation parser<br/>validates n, maps to doc span]
   end
@@ -81,9 +85,14 @@ uv run hybrid-rag search "max.poll.interval.ms" --mode bm25
 export RAG_EMBEDDER=fastembed RAG_RERANKER=cross-encoder RAG_INDEX_DIR=var/index-bge
 uv run hybrid-rag ingest data/handbook/docs
 
+# Metadata filters (repeat a key to OR values; front matter in .md files becomes metadata)
+uv run hybrid-rag search "consumer rebalancing" --filter doc_id=kafka-consumer-groups.md
+uv run hybrid-rag search "retries" --filter team=payments --filter "year>=2024"   # with your own metadata
+
 # Cited answers from Claude
 ant auth login            # or: export ANTHROPIC_API_KEY=...
 uv run hybrid-rag ask "Why do retries need jitter?"
+uv run hybrid-rag ask "Why do retries need jitter?" --stream     # print tokens as they arrive
 
 # HTTP API
 uv run hybrid-rag serve --port 8000
@@ -107,7 +116,51 @@ Interactive docs at `/docs`. Every response carries a `Server-Timing` header.
 | `DELETE` | `/documents/{id}` | Remove a document from every index |
 | `POST` | `/search` | Ranked chunks; `mode` = `hybrid` / `bm25` / `dense`, `fusion` = `rrf` / `weighted`, `rerank` |
 | `POST` | `/answer` | Claude answer with citations (503 without credentials, 422 on refusal) |
-| `GET` | `/stats` | Document, chunk, vector and vocabulary counts, active models |
+| `POST` | `/answer/stream` | The same answer as Server-Sent Events: `sources`, `delta`..., then `done` or `error` |
+| `GET` | `/stats` | Document, chunk, vector and vocabulary counts, active models, cache hit/miss counts |
+
+`/search`, `/answer` and `/answer/stream` accept an optional `filter`:
+
+```jsonc
+{
+  "query": "retry storms",
+  "filter": {
+    "doc_ids": ["exponential-backoff-jitter", "circuit-breaker"],   // optional allow-list
+    "metadata": {
+      "team": ["payments", "platform"],   // any of (a list-valued field matches if any element does)
+      "year": {"gte": 2024},              // numeric range: gt / gte / lt / lte
+      "draft": false                      // equality: string, integer or boolean
+    }
+  }
+}
+```
+
+Conditions are AND-ed. Filters are applied **before** top-k selection in each retriever (a mask in
+the in-memory store, a native payload filter inside Qdrant's HNSW search, an allow-predicate in
+BM25), so a selective filter still returns `k` results. Document metadata comes from the
+`metadata` field on ingest, or from `key: value` front matter when ingesting a directory of
+Markdown files (`source` and `folder` are added automatically).
+
+Streaming (`curl -N` keeps the connection unbuffered):
+
+```text
+$ curl -N localhost:8000/answer/stream -H 'content-type: application/json' -d '{"question": "Why add jitter?"}'
+event: sources
+data: [{"chunk_id": "exponential-backoff-jitter#1", "doc_id": "exponential-backoff-jitter", ...}]
+
+event: delta
+data: {"text": "Without jitter, clients that failed together retry"}
+
+event: delta
+data: {"text": " together, so every retry wave hits the recovering service at once [1]."}
+
+event: done
+data: {"answer": "...", "citations": [{"number": 1, "doc_id": "exponential-backoff-jitter", ...}], ...}
+```
+
+Citation markers in `delta` events are raw model output; the `done` event carries the validated
+answer (unknown citation numbers removed) with document spans. An `error` event after some deltas
+means the partial text must be discarded.
 | `GET` | `/healthz` | Liveness |
 
 ```bash
@@ -147,6 +200,7 @@ Environment variables (or `.env`), all prefixed `RAG_`:
 | `RAG_RERANKER` | `none` | `cross-encoder` with `RAG_RERANKER_MODEL` (`Xenova/ms-marco-MiniLM-L-6-v2`) |
 | `RAG_RERANK_TOP_N` | `30` | candidates rescored by the cross-encoder |
 | `RAG_CANDIDATE_K` / `RAG_RRF_K` | `50` / `60` | first-stage depth per retriever; RRF constant |
+| `RAG_CACHE_SIZE` | `256` | LRU entries of search results (per process); `0` disables |
 | `RAG_ANTHROPIC_MODEL` | `claude-opus-5-5` | model for answers and the faithfulness judge |
 | `RAG_ANSWER_EFFORT` | `medium` | `low` ... `max` |
 | `RAG_INDEX_DIR` / `RAG_PERSIST` | `./var/index` / `true` | where chunks (and in-memory vectors) are saved |
@@ -158,7 +212,14 @@ uv run hybrid-rag eval --dataset data/handbook --chunking               # offlin
 uv run hybrid-rag eval --dataset data/handbook --embedder fastembed --rerank --chunking
 ./scripts/fetch_beir.sh scifact && uv run hybrid-rag eval --dataset data/beir/scifact --embedder fastembed --rerank
 uv run hybrid-rag eval --dataset data/handbook --embedder fastembed --faithfulness 30   # needs Claude credentials
+
+# Error analysis: which queries does hybrid win or lose against each single retriever?
+uv run hybrid-rag eval --dataset data/handbook --compare "Hybrid (RRF)" BM25 Dense --per-query results/pq.jsonl
 ```
+
+`--compare` adds win/loss counts and the largest per-query swings to the report;
+`--per-query` writes every configuration's metrics for every query as JSONL for deeper digging.
+CI runs both for the bge-small benchmarks and puts the tables in the job summary.
 
 **Datasets.** Any [BEIR](https://github.com/beir-cellar/beir)-format dataset works.
 `data/handbook` is a hand-labeled set bundled with the repo: 35 engineering-handbook documents
@@ -273,13 +334,27 @@ What the numbers say:
 - **Claude call.** Adaptive thinking with an explicit effort level, structured outputs (JSON schema)
   for the faithfulness judge, and server-side refusal fallbacks enabled; a final refusal surfaces as
   HTTP 422 instead of an empty answer.
+- **Filters are pre-filters, with one semantics.** `MetadataFilter` defines matching once in
+  Python; the Qdrant store translates it to a native payload filter. A Hypothesis property test
+  generates random filters and checks that the in-memory store, Qdrant and the reference predicate
+  select exactly the same chunks. Post-filtering the fused top-k would silently return fewer than
+  `k` results for selective filters, which a test also pins down.
+- **Streaming keeps citation validation.** Deltas are forwarded as they arrive, but citations are
+  parsed and validated on the complete text and sent in the final `done` event, so clients get low
+  time-to-first-token without trusting unvalidated `[n]` markers. With server-side fallbacks, a
+  mid-stream decline keeps the partial text and the fallback model continues on the same stream;
+  only a refusal of the whole chain becomes an `error` event.
+- **The cache is keyed by index generation.** Every ingest or delete bumps a counter that is part of
+  the cache key, so writes never serve stale results and there is no invalidation bookkeeping; old
+  entries age out of the LRU. It matters most with reranking, where one query costs a cross-encoder
+  pass over 30 candidates.
 - **Everything behind protocols** (`Embedder`, `VectorStore`, `Reranker`, `LLM`), so the full test
   suite runs offline in about three seconds with fakes, while CI also exercises the real models.
 
 ## Testing
 
 ```bash
-uv run pytest -q                       # 116 tests, offline
+uv run pytest -q                       # 190 tests, offline
 uv run ruff check src tests scripts && uv run ruff format --check src tests scripts
 uv run mypy                            # strict
 RAG_TEST_QDRANT_URL=http://localhost:6333 uv run pytest tests/test_vector_stores.py
@@ -288,18 +363,19 @@ RAG_TEST_MODELS=1 uv run pytest tests/test_models.py   # downloads bge-small + M
 
 CI runs lint and strict type checking, the test suite against a Qdrant service container, the
 real-model tests and benchmarks (handbook and SciFact), and a Docker Compose smoke test that ingests
-the handbook through the API, checks search results, deletes a document and verifies the index
+the handbook through the API, checks search results and a metadata-filtered search against Qdrant,
+deletes a document and verifies the index
 survives an API restart.
 
 ## Project layout
 
 ```
 src/hybrid_rag/
-  ingest/        chunking.py (fixed / sentence / markdown), loaders.py
-  retrieval/     bm25.py, fusion.py (RRF, weighted), rerank.py, hybrid.py
+  ingest/        chunking.py (fixed / sentence / markdown), loaders.py (+ front matter)
+  retrieval/     bm25.py, fusion.py (RRF, weighted), rerank.py, filters.py, hybrid.py (+ search cache)
   store/         memory.py (numpy), qdrant.py
-  generation/    llm.py (Claude), answer.py (prompt, citation parsing)
-  eval/          metrics.py, dataset.py (BEIR), retrieval.py, faithfulness.py
+  generation/    llm.py (Claude, streaming), answer.py (prompt, citation parsing, answer events)
+  eval/          metrics.py, dataset.py (BEIR), retrieval.py (+ per-query comparison), faithfulness.py
   api/           app.py, schemas.py
   embeddings.py  index.py  service.py  config.py  cli.py
 data/handbook/   labeled evaluation set (docs/, corpus.jsonl, queries.jsonl, qrels/)
