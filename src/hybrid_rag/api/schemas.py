@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from hybrid_rag.generation.answer import Answer
 from hybrid_rag.models import SearchHit
+from hybrid_rag.retrieval.filters import MetadataFilter
 from hybrid_rag.retrieval.hybrid import Fusion, SearchMode
 
 
@@ -28,11 +29,55 @@ class IngestResponse(BaseModel):
     replaced: int
 
 
+class RangeIn(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    gt: float | None = None
+    gte: float | None = None
+    lt: float | None = None
+    lte: float | None = None
+
+
+MetadataCondition = str | int | bool | list[str | int | bool] | RangeIn
+
+
+class FilterIn(BaseModel):
+    """Restrict retrieval to matching documents. All conditions must hold.
+
+    ``metadata`` maps a document metadata key to a value (equals), a list of values
+    (any of; a list-valued field matches if any element does), or a numeric range
+    such as ``{"gte": 2024}``.
+    """
+
+    model_config = {
+        "extra": "forbid",
+        "json_schema_extra": {"examples": [{"metadata": {"team": ["platform", "data"], "year": {"gte": 2024}}}]},
+    }
+
+    doc_ids: list[str] | None = Field(None, max_length=1000)
+    metadata: dict[str, MetadataCondition] = Field(default_factory=dict)
+
+    def to_filter(self) -> MetadataFilter | None:
+        meta: dict[str, Any] = {
+            k: v.model_dump(exclude_none=True) if isinstance(v, RangeIn) else v for k, v in self.metadata.items()
+        }
+        return MetadataFilter.build(self.doc_ids, meta)
+
+    @model_validator(mode="after")
+    def _valid(self) -> FilterIn:
+        self.to_filter()  # raises ValueError -> 422 with the message
+        return self
+
+
 class RetrievalOptions(BaseModel):
     k: int | None = Field(None, ge=1, le=100)
     mode: SearchMode | None = None
     fusion: Fusion | None = None
     rerank: bool | None = None
+    filter: FilterIn | None = None
+
+    def metadata_filter(self) -> MetadataFilter | None:
+        return self.filter.to_filter() if self.filter is not None else None
 
 
 class SearchRequest(RetrievalOptions):
@@ -110,6 +155,13 @@ class AnswerResponse(BaseModel):
         )
 
 
+class CacheStats(BaseModel):
+    size: int
+    maxsize: int
+    hits: int
+    misses: int
+
+
 class StatsResponse(BaseModel):
     documents: int
     chunks: int
@@ -119,3 +171,4 @@ class StatsResponse(BaseModel):
     chunker: str
     reranker: str | None
     answering: bool
+    cache: CacheStats | None

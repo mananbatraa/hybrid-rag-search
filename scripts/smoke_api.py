@@ -50,6 +50,21 @@ def main(base_url: str) -> None:
             if top["doc_id"] != expected:
                 raise SystemExit(f"expected {expected} for {query!r}, got {top['doc_id']}")
 
+        # Metadata filter is applied inside both retrievers (Qdrant payload filter for dense).
+        allowed = ["bloom-filters", "b-trees"]
+        flt = {"doc_ids": allowed}
+        r = client.post("/search", json={"query": "max.poll.interval.ms exceeded", "k": 5, "filter": flt})
+        r.raise_for_status()
+        got = {h["doc_id"] for h in r.json()["hits"]}
+        print(f"filtered search -> {sorted(got)}")
+        if not got or not got <= set(allowed):
+            raise SystemExit(f"filter leaked documents: {got}")
+
+        # Streaming answers need ANTHROPIC_API_KEY; without it the endpoint must refuse cleanly.
+        r = client.post("/answer/stream", json={"question": "what is a bloom filter?"})
+        if r.status_code not in (200, 503):
+            raise SystemExit(f"/answer/stream returned {r.status_code}")
+
         stats = client.get("/stats").json()
         print("stats:", stats)
         if stats["vectors"] != stats["chunks"]:

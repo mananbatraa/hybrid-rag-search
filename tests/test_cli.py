@@ -37,3 +37,52 @@ def test_eval_writes_outputs(tmp_path: Path, capsys: pytest.CaptureFixture[str])
     assert {r["name"] for r in data["retrieval"]} == {"BM25", "Dense", "Hybrid (weighted)", "Hybrid (RRF)"}
     assert len(data["chunking"]) == 5
     assert "recall@10" in capsys.readouterr().out
+
+
+def test_search_with_filter(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["ingest", str(HANDBOOK / "docs")]) == 0
+    capsys.readouterr()
+    assert main(["search", "consumer group rebalancing", "-k", "3", "--filter", "doc_id=b-trees.md"]) == 0
+    lines = [line for line in capsys.readouterr().out.splitlines() if line[:3].strip().rstrip(".").isdigit()]
+    assert lines and all("b-trees.md#" in line for line in lines)
+
+
+def test_search_rejects_bad_filter() -> None:
+    with pytest.raises(ValueError, match="key=value"):
+        main(["search", "x", "--filter", "oops"])
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_ask(stream: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    import hybrid_rag.service as service_mod
+    from hybrid_rag.generation.answer import AnswerGenerator
+    from tests.conftest import StreamingFakeLLM
+
+    real = service_mod.build_service
+
+    def fake_build(*args: object, **kwargs: object) -> service_mod.RagService:
+        svc = real(with_llm=False)
+        svc.generator = AnswerGenerator(StreamingFakeLLM("Rebalancing pauses consumers [1].", piece=6))
+        return svc
+
+    assert main(["ingest", str(HANDBOOK / "docs")]) == 0
+    monkeypatch.setattr(service_mod, "build_service", fake_build)
+    args = ["ask", "what happens during a rebalance?", "--filter", "doc_id=kafka-consumer-groups.md"]
+    assert main([*args, "--stream"] if stream else args) == 0
+    out = capsys.readouterr().out
+    assert "Rebalancing pauses consumers [1]." in out
+    assert "[1] kafka-consumer-groups.md" in out
+
+
+def test_eval_compare_and_per_query(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    out, per_query = tmp_path / "r", tmp_path / "pq.jsonl"
+    args = ["eval", "--dataset", str(HANDBOOK), "--max-queries", "12", "--out", str(out)]
+    assert main([*args, "--compare", "Hybrid (RRF)", "BM25", "Dense", "--per-query", str(per_query)]) == 0
+    md = out.with_suffix(".md").read_text()
+    assert "per-query error analysis" in md and "**Hybrid (RRF) vs BM25** (ndcg@10)" in md
+    comparisons = json.loads(out.with_suffix(".json").read_text())["comparisons"]
+    assert [c["baseline"] for c in comparisons] == ["BM25", "Dense"]
+    rows = [json.loads(line) for line in per_query.read_text().splitlines()]
+    assert len(rows) == 12 and set(rows[0]["configs"]) == {"BM25", "Dense", "Hybrid (weighted)", "Hybrid (RRF)"}
+    with pytest.raises(SystemExit, match="unknown configuration"):
+        main([*args, "--compare", "Nope", "BM25"])

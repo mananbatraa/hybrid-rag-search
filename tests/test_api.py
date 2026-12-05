@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -10,11 +12,21 @@ from hybrid_rag.config import Settings
 from hybrid_rag.generation.answer import AnswerGenerator
 from hybrid_rag.generation.llm import LLMError, LLMRefusal, LLMResponse
 from hybrid_rag.service import RagService, build_service
-from tests.conftest import FakeLLM, ReverseReranker
+from tests.conftest import FakeLLM, ReverseReranker, StreamingFakeLLM
 
 DOCS = [
-    {"id": "raft", "title": "Raft", "text": "# Raft\n\nA candidate needs votes from a majority to become leader."},
-    {"id": "outbox", "title": "Outbox", "text": "# Outbox\n\nThe relay publishes outbox rows to the broker."},
+    {
+        "id": "raft",
+        "title": "Raft",
+        "text": "# Raft\n\nA candidate needs votes from a majority to become leader.",
+        "metadata": {"team": "storage", "year": 2014, "tags": ["consensus"]},
+    },
+    {
+        "id": "outbox",
+        "title": "Outbox",
+        "text": "# Outbox\n\nThe relay publishes outbox rows to the broker.",
+        "metadata": {"team": "platform", "year": 2021, "tags": ["messaging"]},
+    },
 ]
 
 
@@ -137,3 +149,91 @@ def test_service_enables_llm_with_api_key(tmp_path: Path, monkeypatch: pytest.Mo
     svc_off = build_service(Settings(index_dir=tmp_path, persist=False), with_llm=False)
     with pytest.raises(RuntimeError, match="not configured"):
         svc_off.answer("q")
+
+
+# -- metadata filters --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["bm25", "dense", "hybrid"])
+def test_search_with_filter(client: TestClient, mode: str) -> None:
+    q = {"query": "who becomes leader", "mode": mode}
+    unfiltered = {h["doc_id"] for h in client.post("/search", json=q).json()["hits"]}
+    assert "raft" in unfiltered
+    for flt, expected in [
+        ({"metadata": {"team": "platform"}}, {"outbox"}),
+        ({"metadata": {"year": {"gte": 2015}}}, {"outbox"}),
+        ({"metadata": {"tags": ["consensus", "nothing"]}}, {"raft"}),
+        ({"doc_ids": ["raft"], "metadata": {"team": "platform"}}, set()),
+    ]:
+        hits = client.post("/search", json={**q, "filter": flt}).json()["hits"]
+        assert {h["doc_id"] for h in hits} <= expected and {h["doc_id"] for h in hits} == expected & unfiltered
+
+
+@pytest.mark.parametrize(
+    "flt",
+    [
+        {"metadata": {"year": {"between": [1, 2]}}},
+        {"metadata": {"year": {}}},
+        {"metadata": {"team": []}},
+        {"metadata": {"score": 0.5}},
+        {"unknown": 1},
+    ],
+)
+def test_search_filter_validation(client: TestClient, flt: dict[str, Any]) -> None:
+    assert client.post("/search", json={"query": "x", "filter": flt}).status_code == 422
+
+
+def test_stats_report_cache(client: TestClient) -> None:
+    client.post("/search", json={"query": "leader"})
+    client.post("/search", json={"query": "leader"})
+    cache = client.get("/stats").json()["cache"]
+    assert cache["hits"] >= 1 and cache["size"] >= 1 and cache["maxsize"] == 256
+
+
+# -- streaming answers -------------------------------------------------------------
+
+
+def _events(text: str) -> list[tuple[str, Any]]:
+    out = []
+    for frame in text.strip().split("\n\n"):
+        lines = dict(line.split(": ", 1) for line in frame.splitlines())
+        out.append((lines["event"], json.loads(lines["data"])))
+    return out
+
+
+def test_answer_stream(client: TestClient, service: RagService) -> None:
+    service.generator = AnswerGenerator(StreamingFakeLLM("A majority [1]. Bad [7].", piece=3))
+    with client.stream("POST", "/answer/stream", json={"question": "what does a candidate need?", "k": 2}) as r:
+        assert r.status_code == 200
+        assert r.headers["content-type"].startswith("text/event-stream")
+        events = _events(r.read().decode())
+    names = [e for e, _ in events]
+    assert names[0] == "sources" and names[-1] == "done" and set(names[1:-1]) == {"delta"}
+    assert "".join(d["text"] for e, d in events if e == "delta") == "A majority [1]. Bad [7]."
+    done = events[-1][1]
+    assert done["answer"] == "A majority [1]. Bad." and done["invalid_citations"] == [7]
+    assert done["sources"] == events[0][1]
+
+
+def test_answer_stream_with_filter(client: TestClient, service: RagService) -> None:
+    llm = StreamingFakeLLM("Relay [1].")
+    service.generator = AnswerGenerator(llm)
+    body = {"question": "who becomes leader?", "filter": {"doc_ids": ["outbox"]}}
+    with client.stream("POST", "/answer/stream", json=body) as r:
+        events = _events(r.read().decode())
+    assert {s["doc_id"] for s in events[0][1]} == {"outbox"}
+    assert 'doc="raft"' not in llm.calls[0][1]
+
+
+@pytest.mark.parametrize(("exc", "status"), [(LLMRefusal("declined"), 422), (LLMError("down"), 502)])
+def test_answer_stream_error_event(client: TestClient, service: RagService, exc: Exception, status: int) -> None:
+    service.generator = AnswerGenerator(StreamingFakeLLM("abcdefgh", piece=2, fail_after=(2, exc)))
+    with client.stream("POST", "/answer/stream", json={"question": "leader?"}) as r:
+        events = _events(r.read().decode())
+    assert [e for e, _ in events] == ["sources", "delta", "delta", "error"]
+    assert events[-1][1]["status"] == status
+
+
+def test_answer_stream_requires_llm_and_validates(client: TestClient) -> None:
+    assert client.post("/answer/stream", json={"question": "x"}).status_code == 503
+    assert client.post("/answer/stream", json={"question": ""}).status_code == 422

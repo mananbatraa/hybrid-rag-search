@@ -71,13 +71,13 @@ jobs:
       - name: Handbook benchmark (hashing baseline)
         run: uv run hybrid-rag eval --dataset data/handbook --chunking --out results/handbook-hashing
       - name: Handbook benchmark (bge-small + MiniLM reranker)
-        run: uv run hybrid-rag eval --dataset data/handbook --embedder fastembed --rerank --chunking --out results/handbook-bge
+        run: uv run hybrid-rag eval --dataset data/handbook --embedder fastembed --rerank --chunking --out results/handbook-bge --compare "Hybrid (RRF)" BM25 Dense --per-query results/handbook-bge-per-query.jsonl
       # About 30 minutes on a CPU runner (embedding 9k chunks + reranking), so not on pull requests.
       - name: SciFact benchmark (BEIR, bge-small + MiniLM reranker)
         if: ${{ github.event_name != 'pull_request' }}
         run: |
           ./scripts/fetch_beir.sh scifact
-          uv run hybrid-rag eval --dataset data/beir/scifact --embedder fastembed --rerank --out results/scifact-bge
+          uv run hybrid-rag eval --dataset data/beir/scifact --embedder fastembed --rerank --out results/scifact-bge --compare "Hybrid (RRF)" BM25 Dense
       - name: Faithfulness (Claude judge; needs the ANTHROPIC_API_KEY secret)
         if: ${{ env.ANTHROPIC_API_KEY != '' }}
         run: uv run hybrid-rag eval --dataset data/handbook --embedder fastembed --rerank --faithfulness 30 --out results/handbook-faithfulness

@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from hybrid_rag.api.schemas import (
     AnswerRequest,
     AnswerResponse,
+    CacheStats,
     HitOut,
     IngestRequest,
     IngestResponse,
@@ -22,6 +25,7 @@ from hybrid_rag.api.schemas import (
     SearchResponse,
     StatsResponse,
 )
+from hybrid_rag.generation.answer import AnswerEvent, DeltaEvent, DoneEvent, SourcesEvent
 from hybrid_rag.generation.llm import LLMError, LLMRefusal
 from hybrid_rag.models import Document
 from hybrid_rag.retrieval.hybrid import RetrievalConfig
@@ -42,6 +46,34 @@ def _config(service: RagService, opts: RetrievalOptions) -> RetrievalConfig:
     if opts.rerank and service.retriever.reranker is None:
         raise HTTPException(400, "reranking is not enabled on this server (RAG_RERANKER=cross-encoder)")
     return service.retriever.config.with_overrides(mode=opts.mode, fusion=opts.fusion, rerank=opts.rerank)
+
+
+def sse(event: str, data: object) -> str:
+    """One Server-Sent Events frame (JSON payload on a single ``data:`` line)."""
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def answer_event_stream(events: Iterator[AnswerEvent]) -> Iterator[str]:
+    """Render answer events as SSE: ``sources``, ``delta``..., then ``done`` or ``error``.
+
+    An ``error`` after deltas means the partial text must be discarded by the client.
+    """
+    try:
+        for event in events:
+            if isinstance(event, SourcesEvent):
+                yield sse("sources", [HitOut.from_hit(h).model_dump() for h in event.hits])
+            elif isinstance(event, DeltaEvent):
+                yield sse("delta", {"text": event.text})
+            elif isinstance(event, DoneEvent):
+                yield sse("done", AnswerResponse.from_answer(event.answer).model_dump())
+    except LLMRefusal as exc:
+        yield sse("error", {"status": 422, "detail": str(exc)})
+    except LLMError as exc:
+        log.warning("streamed answer generation failed: %s", exc)
+        yield sse("error", {"status": 502, "detail": str(exc)})
+    except Exception:
+        log.exception("streamed answer generation crashed")
+        yield sse("error", {"status": 500, "detail": "internal error"})
 
 
 def create_app(service: RagService | None = None) -> FastAPI:
@@ -82,6 +114,9 @@ def create_app(service: RagService | None = None) -> FastAPI:
             chunker=svc.index.chunker.name,
             reranker=reranker.name if reranker else None,
             answering=svc.generator is not None,
+            cache=CacheStats(size=len(cache), maxsize=cache.maxsize, hits=cache.hits, misses=cache.misses)
+            if (cache := svc.retriever.cache) is not None
+            else None,
         )
 
     @app.post("/documents", response_model=IngestResponse)
@@ -104,7 +139,7 @@ def create_app(service: RagService | None = None) -> FastAPI:
     @app.post("/search", response_model=SearchResponse)
     def search(body: SearchRequest, svc: Service) -> SearchResponse:
         cfg = _config(svc, body)
-        hits = svc.search(body.query, body.k or svc.settings.default_k, cfg)
+        hits = svc.search(body.query, body.k or svc.settings.default_k, cfg, body.metadata_filter())
         return SearchResponse(query=body.query, mode=cfg.mode, hits=[HitOut.from_hit(h) for h in hits])
 
     @app.post("/answer", response_model=AnswerResponse)
@@ -113,13 +148,34 @@ def create_app(service: RagService | None = None) -> FastAPI:
             raise HTTPException(503, "answer generation is not configured (set ANTHROPIC_API_KEY)")
         cfg = _config(svc, body)
         try:
-            result = svc.answer(body.question, body.k, cfg)
+            result = svc.answer(body.question, body.k, cfg, body.metadata_filter())
         except LLMRefusal as exc:
             raise HTTPException(422, str(exc)) from exc
         except LLMError as exc:
             log.warning("answer generation failed: %s", exc)
             raise HTTPException(502, str(exc)) from exc
         return AnswerResponse.from_answer(result)
+
+    @app.post(
+        "/answer/stream",
+        response_class=StreamingResponse,
+        responses={200: {"content": {"text/event-stream": {}}, "description": "Server-Sent Events"}},
+    )
+    def answer_stream(body: AnswerRequest, svc: Service) -> StreamingResponse:
+        """Stream a cited answer as Server-Sent Events.
+
+        Events: ``sources`` (the numbered hits), ``delta`` (``{"text"}``, repeated),
+        then ``done`` (the same body as ``POST /answer``) or ``error`` (``{"status", "detail"}``).
+        """
+        if svc.generator is None:
+            raise HTTPException(503, "answer generation is not configured (set ANTHROPIC_API_KEY)")
+        cfg = _config(svc, body)
+        events = svc.stream_answer(body.question, body.k, cfg, body.metadata_filter())
+        return StreamingResponse(
+            answer_event_stream(events),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     return app
 

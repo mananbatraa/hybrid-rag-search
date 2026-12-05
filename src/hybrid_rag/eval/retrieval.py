@@ -146,3 +146,72 @@ def results_table(results: Sequence[EvalResult], columns: Sequence[str] | None =
             f"| {r.config.name} | " + " | ".join(cells) + f" | {r.latency_ms_p50:.1f} | {r.latency_ms_p95:.1f} |"
         )
     return "\n".join([header, sep, *rows])
+
+
+@dataclass(frozen=True)
+class QueryDelta:
+    query_id: str
+    baseline: float
+    candidate: float
+
+    @property
+    def delta(self) -> float:
+        return self.candidate - self.baseline
+
+
+@dataclass(frozen=True)
+class Comparison:
+    """Per-query comparison of a candidate configuration against a baseline on one metric."""
+
+    baseline: str
+    candidate: str
+    metric: str
+    wins: list[QueryDelta]
+    losses: list[QueryDelta]
+    ties: int
+
+
+def compare_per_query(
+    baseline: EvalResult, candidate: EvalResult, metric: str = "ndcg@10", eps: float = 1e-9
+) -> Comparison:
+    """Which queries ``candidate`` wins and loses against ``baseline`` (largest swings first)."""
+    if metric not in next(iter(baseline.per_query.values()), {metric: 0.0}):
+        raise ValueError(f"unknown metric {metric!r}")
+    wins: list[QueryDelta] = []
+    losses: list[QueryDelta] = []
+    ties = 0
+    for qid in sorted(set(baseline.per_query) & set(candidate.per_query)):
+        d = QueryDelta(qid, baseline.per_query[qid][metric], candidate.per_query[qid][metric])
+        if d.delta > eps:
+            wins.append(d)
+        elif d.delta < -eps:
+            losses.append(d)
+        else:
+            ties += 1
+    wins.sort(key=lambda d: (-d.delta, d.query_id))
+    losses.sort(key=lambda d: (d.delta, d.query_id))
+    return Comparison(baseline.config.name, candidate.config.name, metric, wins, losses, ties)
+
+
+def comparison_markdown(cmp: Comparison, queries: dict[str, str], limit: int = 5) -> str:
+    """Win/loss summary plus the largest swings each way, for error analysis."""
+
+    def rows(items: list[QueryDelta]) -> list[str]:
+        out = []
+        for d in items[:limit]:
+            text = queries.get(d.query_id, "").replace("|", "\\|")
+            text = text if len(text) <= 90 else text[:87] + "..."
+            out.append(f"| {d.query_id} | {text} | {d.baseline:.3f} | {d.candidate:.3f} | {d.delta:+.3f} |")
+        return out
+
+    head = f"| query | text | {cmp.baseline} | {cmp.candidate} | delta |"
+    sep = "|---|---|---:|---:|---:|"
+    lines = [
+        f"**{cmp.candidate} vs {cmp.baseline}** ({cmp.metric}): "
+        f"{len(cmp.wins)} wins, {len(cmp.losses)} losses, {cmp.ties} ties",
+    ]
+    if cmp.wins:
+        lines += ["", "Largest wins:", "", head, sep, *rows(cmp.wins)]
+    if cmp.losses:
+        lines += ["", "Largest losses:", "", head, sep, *rows(cmp.losses)]
+    return "\n".join(lines)

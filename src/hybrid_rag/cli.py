@@ -12,8 +12,16 @@ from pathlib import Path
 from hybrid_rag.config import Settings
 from hybrid_rag.embeddings import make_embedder
 from hybrid_rag.eval.dataset import load_beir
-from hybrid_rag.eval.retrieval import CHUNKING_CONFIGS, DEFAULT_CONFIGS, evaluate_retrieval, results_table
+from hybrid_rag.eval.retrieval import (
+    CHUNKING_CONFIGS,
+    DEFAULT_CONFIGS,
+    compare_per_query,
+    comparison_markdown,
+    evaluate_retrieval,
+    results_table,
+)
 from hybrid_rag.ingest.loaders import load_directory, load_jsonl
+from hybrid_rag.retrieval.filters import parse_cli_filter
 from hybrid_rag.retrieval.hybrid import SearchMode
 from hybrid_rag.retrieval.rerank import CrossEncoderReranker, Reranker
 
@@ -35,7 +43,8 @@ def _cmd_search(args: argparse.Namespace) -> int:
 
     svc = build_service(with_llm=False)
     cfg = svc.retriever.config.with_overrides(mode=SearchMode(args.mode) if args.mode else None)
-    for i, hit in enumerate(svc.search(args.query, args.k, cfg), 1):
+    flt = parse_cli_filter(args.filter)
+    for i, hit in enumerate(svc.search(args.query, args.k, cfg, flt), 1):
         ranks = ", ".join(f"{k}#{v}" for k, v in hit.ranks.items())
         print(f"{i:2}. {hit.chunk.id}  score={hit.score:.4f}  [{ranks}]")
         print(f"    {hit.chunk.context}")
@@ -44,11 +53,23 @@ def _cmd_search(args: argparse.Namespace) -> int:
 
 
 def _cmd_ask(args: argparse.Namespace) -> int:
+    from hybrid_rag.generation.answer import DeltaEvent, DoneEvent
     from hybrid_rag.service import build_service
 
     svc = build_service(with_llm=True)
-    answer = svc.answer(args.question, args.k)
-    print(answer.text)
+    flt = parse_cli_filter(args.filter)
+    if args.stream:
+        answer = None
+        for event in svc.stream_answer(args.question, args.k, flt=flt):
+            if isinstance(event, DeltaEvent):
+                print(event.text, end="", flush=True)
+            elif isinstance(event, DoneEvent):
+                answer = event.answer
+        print()
+        assert answer is not None
+    else:
+        answer = svc.answer(args.question, args.k, flt=flt)
+        print(answer.text)
     if answer.citations:
         print()
         for c in answer.citations:
@@ -70,6 +91,36 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     results = evaluate_retrieval(dataset, embedder, DEFAULT_CONFIGS, reranker, candidate_k=args.candidate_k)
     md.append(results_table(results))
     sections["retrieval"] = [{"name": r.config.name, **r.metrics, "p50_ms": r.latency_ms_p50} for r in results]
+    by_name = {r.config.name: r for r in results}
+    if args.compare:
+        candidate, baselines = args.compare[0], args.compare[1:]
+        missing = [n for n in args.compare if n not in by_name]
+        if missing:
+            raise SystemExit(f"--compare: unknown configuration(s) {missing}; choose from {sorted(by_name)}")
+        md += ["", f"### {dataset.name} - per-query error analysis", ""]
+        comparisons = []
+        for base in baselines:
+            cmp = compare_per_query(by_name[base], by_name[candidate], args.compare_metric)
+            md += [comparison_markdown(cmp, dataset.queries), ""]
+            comparisons.append(
+                {
+                    "baseline": base,
+                    "candidate": candidate,
+                    "metric": cmp.metric,
+                    "wins": [d.query_id for d in cmp.wins],
+                    "losses": [d.query_id for d in cmp.losses],
+                    "ties": cmp.ties,
+                }
+            )
+        sections["comparisons"] = comparisons
+    if args.per_query:
+        path = Path(args.per_query)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8") as fh:
+            for qid, text in dataset.judged_queries.items():
+                row = {"query_id": qid, "query": text, "relevant": dataset.qrels[qid]}
+                row["configs"] = {r.config.name: r.per_query[qid] for r in results if qid in r.per_query}
+                fh.write(json.dumps(row) + "\n")
     if args.chunking:
         chunk_results = evaluate_retrieval(dataset, embedder, CHUNKING_CONFIGS, None, candidate_k=args.candidate_k)
         md += ["", f"### {dataset.name} - chunking strategies (Hybrid RRF, {embedder.name})", ""]
@@ -133,6 +184,9 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+_FILTER_HELP = "metadata filter, repeatable: team=eng (repeat a key to OR values), year>=2024, doc_id=x"
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hybrid-rag", description=__doc__)
     sub = p.add_subparsers(dest="command", required=True)
@@ -145,11 +199,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("query")
     s.add_argument("-k", type=int, default=8)
     s.add_argument("--mode", choices=[m.value for m in SearchMode])
+    s.add_argument("--filter", action="append", default=[], metavar="COND", help=_FILTER_HELP)
     s.set_defaults(func=_cmd_search)
 
     s = sub.add_parser("ask", help="answer a question with citations (needs ANTHROPIC_API_KEY)")
     s.add_argument("question")
     s.add_argument("-k", type=int, default=None)
+    s.add_argument("--filter", action="append", default=[], metavar="COND", help=_FILTER_HELP)
+    s.add_argument("--stream", action="store_true", help="print the answer as it is generated")
     s.set_defaults(func=_cmd_ask)
 
     s = sub.add_parser("eval", help="evaluate retrieval (and optionally faithfulness) on a BEIR-style dataset")
@@ -162,6 +219,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--reranker-model", default="Xenova/ms-marco-MiniLM-L-6-v2")
     s.add_argument("--candidate-k", type=int, default=50)
     s.add_argument("--chunking", action="store_true", help="also compare chunking strategies")
+    s.add_argument(
+        "--compare",
+        nargs="+",
+        metavar="CONFIG",
+        help='per-query wins/losses of the first configuration against each other one, e.g. "Hybrid (RRF)" BM25',
+    )
+    s.add_argument("--compare-metric", default="ndcg@10")
+    s.add_argument("--per-query", metavar="PATH", help="write per-query metrics for every configuration as JSONL")
     s.add_argument("--faithfulness", type=int, default=0, metavar="N", help="judge N answers with Claude")
     s.add_argument("--out", help="write <out>.md and <out>.json")
     s.set_defaults(func=_cmd_eval)

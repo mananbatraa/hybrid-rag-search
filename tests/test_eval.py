@@ -16,7 +16,14 @@ from hybrid_rag.eval.metrics import (
     precision_at_k,
     recall_at_k,
 )
-from hybrid_rag.eval.retrieval import EvalConfig, evaluate_retrieval, results_table
+from hybrid_rag.eval.retrieval import (
+    EvalConfig,
+    EvalResult,
+    compare_per_query,
+    comparison_markdown,
+    evaluate_retrieval,
+    results_table,
+)
 from hybrid_rag.generation.answer import NOT_FOUND, AnswerGenerator
 from hybrid_rag.generation.llm import LLMError, LLMResponse
 from hybrid_rag.index import Index
@@ -155,3 +162,23 @@ def test_faithfulness_report() -> None:
     assert report.answer_rate == 0.5  # q1 answered, q2 declined, q3 errored (excluded)
     assert report.errors == 1
     assert "leader election" in judge.calls[0][1]
+
+
+def _result(name: str, scores: dict[str, float]) -> EvalResult:
+    per_query = {q: {"ndcg@10": v, "hit@1": 1.0} for q, v in scores.items()}
+    return EvalResult(EvalConfig(name), {"ndcg@10": sum(scores.values()) / len(scores)}, 1.0, 2.0, per_query)
+
+
+def test_compare_per_query_wins_losses_ties() -> None:
+    base = _result("BM25", {"q1": 0.5, "q2": 1.0, "q3": 0.2, "q4": 0.7})
+    cand = _result("Hybrid", {"q1": 0.9, "q2": 0.4, "q3": 0.3, "q4": 0.7})
+    cmp = compare_per_query(base, cand)
+    assert [d.query_id for d in cmp.wins] == ["q1", "q3"]  # largest swing first
+    assert [d.query_id for d in cmp.losses] == ["q2"] and cmp.ties == 1
+    assert cmp.losses[0].delta == pytest.approx(-0.6)
+    md = comparison_markdown(cmp, {"q1": "first | query", "q2": "x" * 120}, limit=1)
+    assert "2 wins, 1 losses, 1 ties" in md
+    assert "first \\| query" in md and "q3" not in md  # limit applies
+    assert "x" * 87 + "..." in md
+    with pytest.raises(ValueError, match="unknown metric"):
+        compare_per_query(base, cand, "recall@99")

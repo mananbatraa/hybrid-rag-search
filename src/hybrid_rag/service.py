@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from hybrid_rag.config import Settings
 from hybrid_rag.embeddings import make_embedder
-from hybrid_rag.generation.answer import Answer, AnswerGenerator
+from hybrid_rag.generation.answer import Answer, AnswerEvent, AnswerGenerator
 from hybrid_rag.generation.llm import ClaudeLLM
 from hybrid_rag.index import Index
 from hybrid_rag.ingest.chunking import make_chunker
 from hybrid_rag.models import SearchHit
-from hybrid_rag.retrieval.hybrid import HybridRetriever, RetrievalConfig
+from hybrid_rag.retrieval.filters import MetadataFilter
+from hybrid_rag.retrieval.hybrid import HybridRetriever, RetrievalConfig, SearchCache
 from hybrid_rag.retrieval.rerank import CrossEncoderReranker, Reranker
 from hybrid_rag.store.base import VectorStore
 from hybrid_rag.store.memory import InMemoryVectorStore
@@ -29,14 +31,37 @@ class RagService:
     retriever: HybridRetriever
     generator: AnswerGenerator | None
 
-    def search(self, query: str, k: int, config: RetrievalConfig | None = None) -> list[SearchHit]:
-        return self.retriever.search(query, k, config)
+    def search(
+        self, query: str, k: int, config: RetrievalConfig | None = None, flt: MetadataFilter | None = None
+    ) -> list[SearchHit]:
+        return self.retriever.search(query, k, config, flt)
 
-    def answer(self, question: str, k: int | None = None, config: RetrievalConfig | None = None) -> Answer:
+    def _generator(self) -> AnswerGenerator:
         if self.generator is None:
             raise RuntimeError("answer generation is not configured (set ANTHROPIC_API_KEY)")
-        hits = self.retriever.search(question, k or self.settings.answer_context_chunks, config)
-        return self.generator.answer(question, hits)
+        return self.generator
+
+    def answer(
+        self,
+        question: str,
+        k: int | None = None,
+        config: RetrievalConfig | None = None,
+        flt: MetadataFilter | None = None,
+    ) -> Answer:
+        generator = self._generator()
+        hits = self.retriever.search(question, k or self.settings.answer_context_chunks, config, flt)
+        return generator.answer(question, hits)
+
+    def stream_answer(
+        self,
+        question: str,
+        k: int | None = None,
+        config: RetrievalConfig | None = None,
+        flt: MetadataFilter | None = None,
+    ) -> Iterator[AnswerEvent]:
+        generator = self._generator()
+        hits = self.retriever.search(question, k or self.settings.answer_context_chunks, config, flt)
+        return generator.stream(question, hits)
 
     def persist(self) -> None:
         if self.settings.persist:
@@ -70,7 +95,8 @@ def build_service(settings: Settings | None = None, *, with_llm: bool | None = N
         rerank=reranker is not None,
         rerank_top_n=settings.rerank_top_n,
     )
-    retriever = HybridRetriever(index, config, reranker)
+    cache = SearchCache(settings.cache_size) if settings.cache_size > 0 else None
+    retriever = HybridRetriever(index, config, reranker, cache)
 
     use_llm = _has_anthropic_credentials() if with_llm is None else with_llm
     generator = None
