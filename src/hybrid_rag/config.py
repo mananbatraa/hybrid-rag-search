@@ -1,0 +1,48 @@
+"""Settings from environment variables (prefix ``RAG_``) or a ``.env`` file."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from hybrid_rag.generation.llm import DEFAULT_MODEL
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="RAG_", env_file=".env", extra="ignore")
+
+    index_dir: Path = Path("./var/index")
+    """Where chunks (and in-memory vectors) are persisted."""
+    persist: bool = True
+    """Load the index from ``index_dir`` at startup and save it after every write."""
+
+    chunker: Literal["fixed", "sentence", "markdown"] = "markdown"
+    chunk_size: int = Field(default=160, gt=0, description="words per chunk")
+    chunk_overlap: int = Field(default=1, ge=0, description="words (fixed) or sentences (sentence/markdown)")
+
+    embedder: Literal["hashing", "fastembed"] = "hashing"
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    hashing_dim: int = Field(default=512, gt=0)
+
+    vector_store: Literal["memory", "qdrant"] = "memory"
+    qdrant_url: str = "http://localhost:6333"
+    qdrant_api_key: str | None = None
+    qdrant_collection: str = "chunks"
+
+    reranker: Literal["none", "cross-encoder"] = "none"
+    reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
+    rerank_top_n: int = Field(default=30, gt=0)
+
+    rrf_k: int = Field(default=60, ge=0)
+    candidate_k: int = Field(default=50, gt=0)
+    default_k: int = Field(default=8, gt=0, le=100)
+
+    anthropic_model: str = DEFAULT_MODEL
+    answer_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
+    answer_context_chunks: int = Field(default=6, gt=0, le=50)
+    answer_max_tokens: int = Field(default=4096, gt=0)
+
+    log_level: str = "INFO"

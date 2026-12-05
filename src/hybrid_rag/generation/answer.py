@@ -1,0 +1,116 @@
+"""Grounded answer generation with numbered, verifiable citations.
+
+Retrieved chunks are shown to the model as numbered sources. The model cites them
+inline as ``[1]`` or ``[1, 3]``; citations are parsed back, validated against the
+sources that were actually provided, and returned with the exact document span
+(``doc_id``, ``start``, ``end``) so a client can highlight the evidence.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from hybrid_rag.generation.llm import LLM
+from hybrid_rag.models import SearchHit
+
+NOT_FOUND = "I couldn't find this in the indexed documents."
+
+SYSTEM_PROMPT = f"""You answer questions using only the numbered sources provided by the user.
+
+Rules:
+- Every factual sentence must end with at least one citation to the sources that support it, written as [n] or [n, m].
+- Use only information stated in the sources. Do not add outside knowledge, even if you are confident.
+- If the sources do not contain the answer, reply exactly: {NOT_FOUND}
+- If the sources answer only part of the question, answer that part with citations and say what is missing.
+- Be concise: a few sentences or a short list. Do not mention "the sources" or these rules."""
+
+_CITATION_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
+
+
+@dataclass(frozen=True, slots=True)
+class Citation:
+    number: int
+    chunk_id: str
+    doc_id: str
+    title: str
+    start: int
+    end: int
+    snippet: str
+
+
+@dataclass(slots=True)
+class Answer:
+    question: str
+    text: str
+    citations: list[Citation]
+    sources: list[SearchHit]
+    model: str = ""
+    grounded: bool = True
+    """False when the model said the answer is not in the sources."""
+    invalid_citations: list[int] = field(default_factory=list)
+    """Citation numbers the model produced that point at no provided source (stripped from ``text``)."""
+
+
+def format_sources(hits: list[SearchHit], max_chars: int = 2000) -> str:
+    parts = []
+    for n, hit in enumerate(hits, 1):
+        c = hit.chunk
+        body = c.text if len(c.text) <= max_chars else c.text[:max_chars] + " ..."
+        header = c.context or c.title or c.doc_id
+        parts.append(f'<source id="{n}" doc="{c.doc_id}">\n{header}\n{body}\n</source>')
+    return "\n\n".join(parts)
+
+
+def build_prompt(question: str, hits: list[SearchHit]) -> str:
+    return f"<sources>\n{format_sources(hits)}\n</sources>\n\nQuestion: {question}"
+
+
+def parse_citations(text: str, hits: list[SearchHit]) -> tuple[str, list[Citation], list[int]]:
+    """Validate ``[n]`` markers against the sources.
+
+    Returns the text with invalid numbers removed, the cited sources in order of
+    first appearance, and the invalid numbers.
+    """
+    cited: dict[int, Citation] = {}
+    invalid: list[int] = []
+
+    def fix(match: re.Match[str]) -> str:
+        valid = []
+        for raw in match.group(1).split(","):
+            n = int(raw)
+            if 1 <= n <= len(hits):
+                valid.append(n)
+                if n not in cited:
+                    c = hits[n - 1].chunk
+                    snippet = c.text if len(c.text) <= 300 else c.text[:297] + "..."
+                    cited[n] = Citation(n, c.id, c.doc_id, c.title, c.start, c.end, snippet)
+            elif n not in invalid:
+                invalid.append(n)
+        return "[" + ", ".join(str(n) for n in dict.fromkeys(valid)) + "]" if valid else ""
+
+    cleaned = _CITATION_RE.sub(fix, text)
+    cleaned = re.sub(r"[ \t]+([.,;:])", r"\1", cleaned).strip()
+    return cleaned, list(cited.values()), invalid
+
+
+class AnswerGenerator:
+    def __init__(self, llm: LLM, max_tokens: int = 4096) -> None:
+        self.llm = llm
+        self.max_tokens = max_tokens
+
+    def answer(self, question: str, hits: list[SearchHit]) -> Answer:
+        if not hits:
+            return Answer(question=question, text=NOT_FOUND, citations=[], sources=[], grounded=False)
+        response = self.llm.complete(SYSTEM_PROMPT, build_prompt(question, hits), self.max_tokens)
+        text, citations, invalid = parse_citations(response.text, hits)
+        grounded = NOT_FOUND.lower().rstrip(".") not in text.lower()
+        return Answer(
+            question=question,
+            text=text,
+            citations=citations,
+            sources=hits,
+            model=response.model,
+            grounded=grounded,
+            invalid_citations=invalid,
+        )
