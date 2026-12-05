@@ -1,0 +1,65 @@
+"""End-to-end smoke test against a running API: ingest the handbook, search, delete.
+
+Usage: ``uv run python scripts/smoke_api.py [base_url]``
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+from pathlib import Path
+
+import httpx
+
+CORPUS = Path(__file__).resolve().parent.parent / "data" / "handbook" / "corpus.jsonl"
+
+
+def wait_ready(client: httpx.Client, timeout: float = 90.0) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if client.get("/healthz").status_code == 200:
+                return
+        except httpx.TransportError:
+            pass
+        if time.monotonic() > deadline:
+            raise SystemExit("API did not become healthy")
+        time.sleep(1)
+
+
+def main(base_url: str) -> None:
+    with httpx.Client(base_url=base_url, timeout=60) as client:
+        wait_ready(client)
+        docs = [json.loads(line) for line in CORPUS.read_text().splitlines() if line.strip()]
+        payload = {"documents": [{"id": d["_id"], "title": d["title"], "text": d["text"]} for d in docs]}
+        r = client.post("/documents", json=payload)
+        r.raise_for_status()
+        print("ingest:", r.json())
+
+        checks = {
+            "max.poll.interval.ms exceeded": "kafka-consumer-groups",
+            "two doctors both go off call": "isolation-anomalies",
+            "InstallSnapshot RPC": "raft-snapshots",
+        }
+        for query, expected in checks.items():
+            r = client.post("/search", json={"query": query, "k": 3})
+            r.raise_for_status()
+            top = r.json()["hits"][0]
+            print(f"search {query!r} -> {top['doc_id']} ranks={top['ranks']}")
+            if top["doc_id"] != expected:
+                raise SystemExit(f"expected {expected} for {query!r}, got {top['doc_id']}")
+
+        stats = client.get("/stats").json()
+        print("stats:", stats)
+        if stats["vectors"] != stats["chunks"]:
+            raise SystemExit("vector store and chunk store disagree")
+        assert client.delete("/documents/raft-snapshots").status_code == 204
+        after = client.get("/stats").json()
+        if after["documents"] != stats["documents"] - 1 or after["vectors"] != after["chunks"]:
+            raise SystemExit(f"delete did not propagate: {after}")
+        print("smoke test passed")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1] if len(sys.argv) > 1 else "http://localhost:8000")

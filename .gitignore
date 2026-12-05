@@ -13,3 +13,4 @@ var/
 results/
 .env
 *.egg-info/
+data/beir/

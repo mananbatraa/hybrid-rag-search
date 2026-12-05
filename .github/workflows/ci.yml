@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --locked --all-extras
+      - run: uv run ruff check src tests scripts
+      - run: uv run ruff format --check src tests scripts
+      - run: uv run mypy
+
+  test:
+    runs-on: ubuntu-latest
+    services:
+      qdrant:
+        image: qdrant/qdrant:v1.20.3
+        ports: ["6333:6333"]
+    env:
+      RAG_TEST_QDRANT_URL: http://localhost:6333
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --locked --all-extras
+      - name: Wait for Qdrant
+        run: |
+          for i in $(seq 1 30); do curl -fs http://localhost:6333/healthz && exit 0; sleep 2; done; exit 1
+      - run: uv run pytest -q
+      - name: Dataset is reproducible from its source
+        run: |
+          uv run python scripts/build_handbook_dataset.py
+          git diff --exit-code data/handbook
+
+  # Real models: embedding + cross-encoder tests and the benchmark tables in the README.
+  eval:
+    runs-on: ubuntu-latest
+    env:
+      FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.cache/fastembed
+      RAG_TEST_MODELS: "1"
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: actions/cache@v4
+        with:
+          path: .cache/fastembed
+          key: fastembed-bge-small-minilm-v1
+      - run: uv sync --locked --all-extras
+      - run: uv run pytest -q tests/test_models.py
+      - name: Handbook benchmark (hashing baseline)
+        run: uv run hybrid-rag eval --dataset data/handbook --chunking --out results/handbook-hashing
+      - name: Handbook benchmark (bge-small + MiniLM reranker)
+        run: uv run hybrid-rag eval --dataset data/handbook --embedder fastembed --rerank --chunking --out results/handbook-bge
+      - name: SciFact benchmark (BEIR, bge-small + MiniLM reranker)
+        run: |
+          ./scripts/fetch_beir.sh scifact
+          uv run hybrid-rag eval --dataset data/beir/scifact --embedder fastembed --rerank --out results/scifact-bge
+      - name: Faithfulness (Claude judge; needs the ANTHROPIC_API_KEY secret)
+        if: ${{ env.ANTHROPIC_API_KEY != '' }}
+        run: uv run hybrid-rag eval --dataset data/handbook --embedder fastembed --rerank --faithfulness 30 --out results/handbook-faithfulness
+      - name: Job summary
+        run: cat results/*.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: eval-results
+          path: results/
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: docker compose up -d --build --wait
+      - run: uv run --with httpx python scripts/smoke_api.py http://localhost:8000
+      - name: Index survives an API restart
+        run: |
+          docker compose restart api
+          for i in $(seq 1 30); do curl -fs localhost:8000/healthz && break; sleep 2; done
+          curl -fs localhost:8000/stats | tee /dev/stderr | python3 -c "import json,sys; s=json.load(sys.stdin); assert s['documents']==34 and s['vectors']==s['chunks']>0, s"
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down -v

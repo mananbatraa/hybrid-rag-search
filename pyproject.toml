@@ -4,7 +4,6 @@ version = "0.1.0"
 description = "Hybrid retrieval (BM25 + dense + RRF + cross-encoder reranking) with cited answers from Claude and an evaluation harness"
 readme = "README.md"
 authors = [{ name = "Manan Batra" }]
-license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
     "anthropic>=1",
