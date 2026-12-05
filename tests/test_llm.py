@@ -7,7 +7,7 @@ import anthropic
 import httpx2
 import pytest
 
-from hybrid_rag.generation.llm import DEFAULT_MODEL, FALLBACK_BETA, ClaudeLLM, LLMError, LLMRefusal
+from hybrid_rag.generation.llm import DEFAULT_MODEL, FALLBACK_BETA, ClaudeLLM, LLMError, LLMRefusal, LLMResponse
 
 
 def _message(text: str, stop_reason: str = "end_turn", **extra: Any) -> dict[str, Any]:
@@ -107,3 +107,70 @@ def test_complete_json_uses_structured_output() -> None:
 def test_complete_json_rejects_bad_output(text: str) -> None:
     with pytest.raises(LLMError, match="JSON"):
         _llm(Recorder(body=_message(text))).complete_json("s", "p", {"type": "object"})
+
+
+# -- streaming -------------------------------------------------------------------
+
+
+def _sse(events: list[dict[str, Any]]) -> bytes:
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
+
+
+def _stream_events(
+    pieces: list[str], stop_reason: str = "end_turn", model: str = DEFAULT_MODEL, **delta_extra: Any
+) -> list[dict[str, Any]]:
+    start = _message("", stop_reason=None)  # type: ignore[arg-type]
+    start.update(content=[], model=model, usage={"input_tokens": 12, "output_tokens": 1})
+    events: list[dict[str, Any]] = [
+        {"type": "message_start", "message": start},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+    ]
+    events += [{"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": p}} for p in pieces]
+    events += [
+        {"type": "content_block_stop", "index": 0},
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": stop_reason, "stop_sequence": None, **delta_extra},
+            "usage": {"output_tokens": 9},
+        },
+        {"type": "message_stop"},
+    ]
+    return events
+
+
+class StreamRecorder(Recorder):
+    def __init__(self, events: list[dict[str, Any]]) -> None:
+        super().__init__()
+        self.events = events
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        self.requests.append(request)
+        return httpx2.Response(200, headers={"content-type": "text/event-stream"}, content=_sse(self.events))
+
+
+def test_stream_yields_deltas_then_final_response() -> None:
+    rec = StreamRecorder(_stream_events(["A candidate ", "needs a ", "majority [1]."]))
+    events = list(_llm(rec).stream("sys", "q?", max_tokens=321))
+    assert events[:-1] == ["A candidate ", "needs a ", "majority [1]."]
+    final = events[-1]
+    assert isinstance(final, LLMResponse)
+    assert final.text == "A candidate needs a majority [1]." and final.stop_reason == "end_turn"
+    assert final.output_tokens == 9
+    body = rec.last_json
+    assert body["stream"] is True and body["max_tokens"] == 321
+    assert body["thinking"] == {"type": "adaptive"} and body["fallbacks"] == "default"
+    assert FALLBACK_BETA in rec.requests[-1].headers["anthropic-beta"]
+
+
+def test_stream_refusal_raises_after_partial() -> None:
+    rec = StreamRecorder(_stream_events(["partial "], stop_reason="refusal"))
+    events = _llm(rec).stream("s", "p")
+    assert next(events) == "partial "
+    with pytest.raises(LLMRefusal):
+        next(events)
+
+
+def test_stream_http_error_wrapped() -> None:
+    rec = Recorder(status=529, body={"type": "error", "error": {"type": "overloaded_error", "message": "busy"}})
+    with pytest.raises(LLMError, match="529"):
+        list(_llm(rec).stream("s", "p"))

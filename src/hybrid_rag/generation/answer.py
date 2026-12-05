@@ -9,9 +9,10 @@ sources that were actually provided, and returned with the exact document span
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from hybrid_rag.generation.llm import LLM
+from hybrid_rag.generation.llm import LLM, LLMResponse, StreamingLLM
 from hybrid_rag.models import SearchHit
 
 NOT_FOUND = "I couldn't find this in the indexed documents."
@@ -50,6 +51,30 @@ class Answer:
     """False when the model said the answer is not in the sources."""
     invalid_citations: list[int] = field(default_factory=list)
     """Citation numbers the model produced that point at no provided source (stripped from ``text``)."""
+
+
+@dataclass(frozen=True, slots=True)
+class SourcesEvent:
+    """First event of a streamed answer: the numbered sources the model sees."""
+
+    hits: list[SearchHit]
+
+
+@dataclass(frozen=True, slots=True)
+class DeltaEvent:
+    """A chunk of raw answer text (citation markers are validated only in :class:`DoneEvent`)."""
+
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class DoneEvent:
+    """Last event: the complete answer with validated citations."""
+
+    answer: Answer
+
+
+AnswerEvent = SourcesEvent | DeltaEvent | DoneEvent
 
 
 def format_sources(hits: list[SearchHit], max_chars: int = 2000) -> str:
@@ -103,6 +128,37 @@ class AnswerGenerator:
         if not hits:
             return Answer(question=question, text=NOT_FOUND, citations=[], sources=[], grounded=False)
         response = self.llm.complete(SYSTEM_PROMPT, build_prompt(question, hits), self.max_tokens)
+        return self._finish(question, hits, response)
+
+    def stream(self, question: str, hits: list[SearchHit]) -> Iterator[AnswerEvent]:
+        """Stream an answer: :class:`SourcesEvent`, then deltas, then :class:`DoneEvent`.
+
+        Falls back to a single delta when the LLM cannot stream. Errors from the LLM
+        propagate after any deltas already sent; the caller must discard that partial text.
+        """
+        yield SourcesEvent(hits)
+        if not hits:
+            yield DeltaEvent(NOT_FOUND)
+            yield DoneEvent(Answer(question=question, text=NOT_FOUND, citations=[], sources=[], grounded=False))
+            return
+        prompt = build_prompt(question, hits)
+        if not isinstance(self.llm, StreamingLLM):
+            response = self.llm.complete(SYSTEM_PROMPT, prompt, self.max_tokens)
+            yield DeltaEvent(response.text)
+            yield DoneEvent(self._finish(question, hits, response))
+            return
+        final: LLMResponse | None = None
+        for event in self.llm.stream(SYSTEM_PROMPT, prompt, self.max_tokens):
+            if isinstance(event, LLMResponse):
+                final = event
+            else:
+                yield DeltaEvent(event)
+        if final is None:
+            raise RuntimeError("LLM stream ended without a final response")
+        yield DoneEvent(self._finish(question, hits, final))
+
+    @staticmethod
+    def _finish(question: str, hits: list[SearchHit], response: LLMResponse) -> Answer:
         text, citations, invalid = parse_citations(response.text, hits)
         grounded = NOT_FOUND.lower().rstrip(".") not in text.lower()
         return Answer(

@@ -1,17 +1,23 @@
 from __future__ import annotations
 
+import pytest
+
 from hybrid_rag.generation.answer import (
     NOT_FOUND,
     SYSTEM_PROMPT,
     AnswerGenerator,
+    DeltaEvent,
+    DoneEvent,
+    SourcesEvent,
     build_prompt,
     format_sources,
     parse_citations,
 )
+from hybrid_rag.generation.llm import LLMRefusal
 from hybrid_rag.index import Index
 from hybrid_rag.models import Chunk, SearchHit
 from hybrid_rag.retrieval.hybrid import HybridRetriever
-from tests.conftest import FakeLLM
+from tests.conftest import FakeLLM, StreamingFakeLLM
 
 
 def _hits(n: int) -> list[SearchHit]:
@@ -77,3 +83,39 @@ def test_generator_without_hits_skips_llm() -> None:
     answer = AnswerGenerator(llm).answer("anything", [])
     assert answer.text == NOT_FOUND and not answer.grounded
     assert llm.calls == []
+
+
+def test_stream_events_order_and_final_answer() -> None:
+    llm = StreamingFakeLLM("Leaders need votes [2]. Nope [9].", piece=5)
+    events = list(AnswerGenerator(llm).stream("q?", _hits(2)))
+    assert isinstance(events[0], SourcesEvent) and len(events[0].hits) == 2
+    deltas = [e.text for e in events if isinstance(e, DeltaEvent)]
+    assert len(deltas) > 3 and "".join(deltas) == "Leaders need votes [2]. Nope [9]."
+    done = events[-1]
+    assert isinstance(done, DoneEvent)
+    assert done.answer.text == "Leaders need votes [2]. Nope."  # validated only at the end
+    assert done.answer.invalid_citations == [9] and done.answer.model == "fake-stream"
+    assert [c.number for c in done.answer.citations] == [2]
+
+
+def test_stream_falls_back_to_complete_for_non_streaming_llm() -> None:
+    events = list(AnswerGenerator(FakeLLM("All good [1].")).stream("q?", _hits(1)))
+    assert [type(e) for e in events] == [SourcesEvent, DeltaEvent, DoneEvent]
+    assert isinstance(events[-1], DoneEvent) and events[-1].answer.model == "fake-model"
+
+
+def test_stream_without_hits_skips_llm() -> None:
+    llm = StreamingFakeLLM()
+    events = list(AnswerGenerator(llm).stream("q?", []))
+    assert isinstance(events[1], DeltaEvent) and events[1].text == NOT_FOUND
+    assert isinstance(events[-1], DoneEvent) and events[-1].answer.grounded is False
+    assert llm.calls == []
+
+
+def test_stream_error_propagates_after_partial() -> None:
+    llm = StreamingFakeLLM("abcdefghijkl", piece=2, fail_after=(3, LLMRefusal("declined")))
+    events = AnswerGenerator(llm).stream("q?", _hits(1))
+    seen = [next(events) for _ in range(4)]  # sources + three deltas
+    with pytest.raises(LLMRefusal):
+        next(events)
+    assert [e.text for e in seen if isinstance(e, DeltaEvent)] == ["ab", "cd", "ef"]

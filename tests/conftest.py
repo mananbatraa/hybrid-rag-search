@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from hybrid_rag.embeddings import HashingEmbedder
-from hybrid_rag.generation.llm import LLMResponse
+from hybrid_rag.generation.llm import LLMResponse, LLMStreamEvent
 from hybrid_rag.index import Index
 from hybrid_rag.ingest.chunking import MarkdownChunker
 from hybrid_rag.models import Document
@@ -61,6 +61,26 @@ class FakeLLM:
     def complete_json(self, system: str, prompt: str, schema: dict[str, Any], max_tokens: int = 4096) -> dict[str, Any]:
         self.calls.append((system, prompt))
         return self.json_reply
+
+
+class StreamingFakeLLM(FakeLLM):
+    """A FakeLLM that streams its canned text in fixed-size pieces.
+
+    ``fail_after`` raises that exception after that many deltas (mid-stream failure).
+    """
+
+    def __init__(self, text: str = "Answer [1].", piece: int = 4, fail_after: tuple[int, Exception] | None = None):
+        super().__init__(text)
+        self.piece = piece
+        self.fail_after = fail_after
+
+    def stream(self, system: str, prompt: str, max_tokens: int = 4096) -> Iterator[LLMStreamEvent]:
+        self.calls.append((system, prompt))
+        for n, i in enumerate(range(0, len(self.text), self.piece)):
+            if self.fail_after is not None and n == self.fail_after[0]:
+                raise self.fail_after[1]
+            yield self.text[i : i + self.piece]
+        yield LLMResponse(text=self.text, model="fake-stream", stop_reason="end_turn")
 
 
 class ReverseReranker:

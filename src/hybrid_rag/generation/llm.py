@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -32,12 +33,27 @@ class LLMResponse:
     output_tokens: int = 0
 
 
+LLMStreamEvent = str | LLMResponse
+"""A streamed text delta, or (exactly once, last) the final response."""
+
+
 @runtime_checkable
 class LLM(Protocol):
     def complete(self, system: str, prompt: str, max_tokens: int = 4096) -> LLMResponse: ...
 
     def complete_json(self, system: str, prompt: str, schema: dict[str, Any], max_tokens: int = 4096) -> dict[str, Any]:
         """Return a JSON object that validates against ``schema`` (structured outputs)."""
+        ...
+
+
+@runtime_checkable
+class StreamingLLM(LLM, Protocol):
+    def stream(self, system: str, prompt: str, max_tokens: int = 4096) -> Iterator[LLMStreamEvent]:
+        """Yield text deltas as they arrive, then one :class:`LLMResponse` with the full text.
+
+        Raises :class:`LLMRefusal` / :class:`LLMError` (possibly after some deltas, in
+        which case the caller must discard the partial text).
+        """
         ...
 
 
@@ -61,7 +77,7 @@ class ClaudeLLM:
         self.effort = effort
         self.use_fallbacks = use_fallbacks
 
-    def _create(self, system: str, prompt: str, max_tokens: int, output_config: dict[str, Any]) -> Any:
+    def _kwargs(self, system: str, prompt: str, max_tokens: int, output_config: dict[str, Any]) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "model": self.model,
             "max_tokens": max_tokens,
@@ -73,12 +89,41 @@ class ClaudeLLM:
         if self.use_fallbacks:
             kwargs["betas"] = [FALLBACK_BETA]
             kwargs["fallbacks"] = "default"
+        return kwargs
+
+    def _create(self, system: str, prompt: str, max_tokens: int, output_config: dict[str, Any]) -> Any:
         try:
-            return self.client.beta.messages.create(**kwargs)
+            return self.client.beta.messages.create(**self._kwargs(system, prompt, max_tokens, output_config))
         except anthropic.APIStatusError as exc:
             raise LLMError(f"Claude API error {exc.status_code}: {exc.message}") from exc
         except anthropic.APIConnectionError as exc:
             raise LLMError(f"could not reach the Claude API: {exc}") from exc
+
+    def stream(self, system: str, prompt: str, max_tokens: int = 4096) -> Iterator[LLMStreamEvent]:
+        """Stream the answer text.
+
+        With server-side fallbacks a decline mid-stream keeps the partial text and the
+        fallback model continues on the same stream, so deltas stay valid; only a
+        refusal of the whole chain (final ``stop_reason == "refusal"``) is an error.
+        """
+        kwargs = self._kwargs(system, prompt, max_tokens, {"effort": self.effort})
+        try:
+            with self.client.beta.messages.stream(**kwargs) as stream:
+                for text in stream.text_stream:
+                    if text:
+                        yield text
+                message = stream.get_final_message()
+        except anthropic.APIStatusError as exc:
+            raise LLMError(f"Claude API error {exc.status_code}: {exc.message}") from exc
+        except anthropic.APIConnectionError as exc:
+            raise LLMError(f"could not reach the Claude API: {exc}") from exc
+        yield LLMResponse(
+            text=self._text(message),
+            model=str(message.model),
+            stop_reason=message.stop_reason,
+            input_tokens=int(getattr(message.usage, "input_tokens", 0) or 0),
+            output_tokens=int(getattr(message.usage, "output_tokens", 0) or 0),
+        )
 
     @staticmethod
     def _text(message: Any) -> str:
