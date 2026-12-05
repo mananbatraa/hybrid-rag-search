@@ -1,0 +1,157 @@
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import pytest
+
+from hybrid_rag.embeddings import HashingEmbedder
+from hybrid_rag.eval.dataset import EvalDataset, load_beir
+from hybrid_rag.eval.faithfulness import evaluate_faithfulness
+from hybrid_rag.eval.metrics import (
+    dedupe,
+    hit_rate_at_k,
+    mrr_at_k,
+    ndcg_at_k,
+    precision_at_k,
+    recall_at_k,
+)
+from hybrid_rag.eval.retrieval import EvalConfig, evaluate_retrieval, results_table
+from hybrid_rag.generation.answer import NOT_FOUND, AnswerGenerator
+from hybrid_rag.generation.llm import LLMError, LLMResponse
+from hybrid_rag.index import Index
+from hybrid_rag.ingest.chunking import MarkdownChunker
+from hybrid_rag.models import Document
+from hybrid_rag.retrieval.hybrid import HybridRetriever, SearchMode
+from tests.conftest import HANDBOOK, FakeLLM, ReverseReranker
+
+REL = {"a": 2, "b": 1}
+
+
+def test_recall_precision_hit() -> None:
+    assert recall_at_k(["x", "a", "y", "b"], REL, 2) == 0.5
+    assert recall_at_k(["x", "a", "y", "b"], REL, 4) == 1.0
+    assert recall_at_k(["a"], {}, 1) == 0.0
+    assert precision_at_k(["a", "x"], REL, 2) == 0.5
+    assert precision_at_k(["a"], REL, 0) == 0.0
+    assert hit_rate_at_k(["x", "b"], REL, 1) == 0.0
+    assert hit_rate_at_k(["x", "b"], REL, 2) == 1.0
+
+
+def test_mrr() -> None:
+    assert mrr_at_k(["x", "y", "b"], REL, 10) == pytest.approx(1 / 3)
+    assert mrr_at_k(["x", "y", "b"], REL, 2) == 0.0
+
+
+def test_ndcg_graded() -> None:
+    assert ndcg_at_k(["a", "b"], REL, 2) == pytest.approx(1.0)
+    ideal = 3 + 1 / math.log2(3)
+    assert ndcg_at_k(["b", "a"], REL, 2) == pytest.approx((1 + 3 / math.log2(3)) / ideal)
+    assert ndcg_at_k(["x"], REL, 1) == 0.0
+    assert ndcg_at_k(["x"], {}, 1) == 0.0
+
+
+def test_dedupe_keeps_first() -> None:
+    assert dedupe(["a", "b", "a", "c", "b"]) == ["a", "b", "c"]
+
+
+def test_load_bundled_handbook() -> None:
+    ds = load_beir(HANDBOOK)
+    assert ds.name == "handbook"
+    assert len(ds.corpus) >= 30 and len(ds.judged_queries) >= 50
+    assert all(rel for rel in ds.qrels.values())
+    assert load_beir(HANDBOOK, max_queries=5).judged_queries.keys() == set(sorted(ds.qrels)[:5])
+
+
+def test_dataset_validates_references(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="unknown documents"):
+        EvalDataset("x", [Document("a", "t")], {"q": "?"}, {"q": {"zzz": 1}})
+    with pytest.raises(ValueError, match="unknown queries"):
+        EvalDataset("x", [Document("a", "t")], {}, {"q": {"a": 1}})
+
+
+def test_load_beir_skips_header_and_zero_scores(tmp_path: Path) -> None:
+    (tmp_path / "qrels").mkdir()
+    (tmp_path / "corpus.jsonl").write_text('{"_id": "d1", "title": "T", "text": "hello"}\n{"_id": "d2", "text": "x"}\n')
+    (tmp_path / "queries.jsonl").write_text('{"_id": "q1", "text": "hi"}\n{"_id": "q2", "text": "unjudged"}\n')
+    (tmp_path / "qrels" / "test.tsv").write_text("query-id\tcorpus-id\tscore\nq1\td1\t1\nq1\td2\t0\n")
+    ds = load_beir(tmp_path)
+    assert ds.qrels == {"q1": {"d1": 1}}
+    assert ds.queries == {"q1": "hi"}
+
+
+def _small_dataset() -> EvalDataset:
+    docs = [
+        Document("raft", "# Raft\n\nLeader election uses randomized timeouts and majority votes."),
+        Document("bloom", "# Bloom\n\nBloom filters answer set membership with false positives."),
+        Document("kafka", "# Kafka\n\nConsumer groups commit offsets per partition."),
+    ]
+    return EvalDataset(
+        "small",
+        docs,
+        {"q1": "leader election timeouts", "q2": "false positives membership", "q3": "partition offsets"},
+        {"q1": {"raft": 2}, "q2": {"bloom": 2}, "q3": {"kafka": 2}},
+    )
+
+
+def test_evaluate_retrieval_and_table() -> None:
+    configs = [
+        EvalConfig("bm25", mode=SearchMode.BM25),
+        EvalConfig("hybrid"),
+        EvalConfig("rerank", rerank=True),  # skipped: no reranker
+    ]
+    results = evaluate_retrieval(_small_dataset(), HashingEmbedder(128), configs, ks=(1, 3))
+    assert [r.config.name for r in results] == ["bm25", "hybrid"]
+    for r in results:
+        assert r.metrics["recall@1"] == 1.0 and r.metrics["mrr@3"] == 1.0
+        assert set(r.per_query) == {"q1", "q2", "q3"}
+        assert r.latency_ms_p95 >= r.latency_ms_p50 >= 0
+    table = results_table(results, ["recall@1", "ndcg@3"])
+    assert table.splitlines()[0] == "| Configuration | recall@1 | ndcg@3 | p50 ms | p95 ms |"
+    assert "| bm25 | **1.000** | **1.000** |" in table
+    assert results_table([]) == "_no results_"
+
+
+def test_evaluate_retrieval_with_reranker_runs_rerank_rows() -> None:
+    results = evaluate_retrieval(
+        _small_dataset(), HashingEmbedder(64), [EvalConfig("rr", rerank=True)], ReverseReranker(), ks=(1,)
+    )
+    assert len(results) == 1 and "recall@1" in results[0].metrics
+
+
+def test_handbook_hybrid_quality_floor() -> None:
+    """Regression guard: the offline pipeline must stay above known-good numbers."""
+    ds = load_beir(HANDBOOK)
+    results = {r.config.name: r for r in evaluate_retrieval(ds, HashingEmbedder(512), [EvalConfig("rrf")])}
+    assert results["rrf"].metrics["recall@10"] >= 0.9
+    assert results["rrf"].metrics["ndcg@10"] >= 0.85
+
+
+class _JudgeLLM(FakeLLM):
+    def complete(self, system: str, prompt: str, max_tokens: int = 4096) -> LLMResponse:
+        if "unanswerable" in prompt:
+            return LLMResponse(NOT_FOUND, "fake", "end_turn")
+        if "explode" in prompt:
+            raise LLMError("boom")
+        return LLMResponse("Claim one [1]. Claim two [2].", "fake", "end_turn")
+
+
+def test_faithfulness_report() -> None:
+    ds = _small_dataset()
+    index = Index(MarkdownChunker(), HashingEmbedder(64))
+    index.ingest(ds.corpus)
+    judge = FakeLLM(
+        json_reply={
+            "claims": [
+                {"claim": "one", "supported": True, "supporting_sources": [1]},
+                {"claim": "two", "supported": False, "supporting_sources": []},
+            ]
+        }
+    )
+    questions = {"q1": "leader election", "q2": "unanswerable thing", "q3": "explode please"}
+    report = evaluate_faithfulness(questions, HybridRetriever(index), AnswerGenerator(_JudgeLLM()), judge, k=3)
+    assert report.faithfulness == 0.5
+    assert report.citation_precision == 0.5  # cited [1, 2], judge used only [1]
+    assert report.answer_rate == 0.5  # q1 answered, q2 declined, q3 errored (excluded)
+    assert report.errors == 1
+    assert "leader election" in judge.calls[0][1]
