@@ -10,6 +10,7 @@ import pytest
 from qdrant_client import QdrantClient
 
 from hybrid_rag.embeddings import l2_normalize
+from hybrid_rag.retrieval.filters import MetadataFilter
 from hybrid_rag.store.base import VectorStore
 from hybrid_rag.store.memory import InMemoryVectorStore
 from hybrid_rag.store.qdrant import QdrantVectorStore, point_id
@@ -115,7 +116,15 @@ def test_qdrant_server_roundtrip() -> None:
         )
         assert store.count() == 300
         assert store.search(_vecs(_basis(3))[0], 1)[0][0] == "c3"
-        store.delete_documents(["d"])
+        store.upsert(
+            ["m0", "m1"],
+            ["dm", "dm"],
+            _vecs(_basis(3), _basis(3, 0.2)),
+            [{"team": "eng", "year": 2020}, {"team": "ops", "year": 2024}],
+        )
+        hits = store.search(_vecs(_basis(3))[0], 5, MetadataFilter.build(None, {"year": {"gte": 2022}}))
+        assert [c for c, _ in hits] == ["m1"]
+        store.delete_documents(["d", "dm"])
         assert store.count() == 0
     finally:
         store.client.delete_collection(collection)

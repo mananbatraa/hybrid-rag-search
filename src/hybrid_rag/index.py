@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +13,7 @@ from hybrid_rag.embeddings import Embedder
 from hybrid_rag.ingest.chunking import Chunker
 from hybrid_rag.models import Chunk, Document
 from hybrid_rag.retrieval.bm25 import BM25Index
+from hybrid_rag.retrieval.filters import MetadataFilter
 from hybrid_rag.store.base import VectorStore
 from hybrid_rag.store.memory import InMemoryVectorStore
 
@@ -45,6 +46,7 @@ class Index:
         self._chunks: dict[str, Chunk] = {}
         self._doc_chunks: dict[str, list[str]] = {}
         self._lock = threading.RLock()
+        self._generation = 0
 
     # -- reads ---------------------------------------------------------------
     @property
@@ -54,6 +56,20 @@ class Index:
     @property
     def chunk_count(self) -> int:
         return len(self._chunks)
+
+    @property
+    def generation(self) -> int:
+        """Incremented on every write; caches key on it so they never serve stale results."""
+        return self._generation
+
+    def chunk_filter(self, flt: MetadataFilter) -> Callable[[str], bool]:
+        """A chunk-id predicate for ``flt`` (used to pre-filter lexical candidates)."""
+
+        def allow(chunk_id: str) -> bool:
+            chunk = self._chunks.get(chunk_id)
+            return chunk is not None and flt.matches(chunk.doc_id, chunk.metadata)
+
+        return allow
 
     def get(self, chunk_id: str) -> Chunk | None:
         return self._chunks.get(chunk_id)
@@ -87,7 +103,12 @@ class Index:
             offset = 0
             for batch in vectors:
                 batch_chunks = new_chunks[offset : offset + len(batch)]
-                self.vectors.upsert([c.id for c in batch_chunks], [c.doc_id for c in batch_chunks], batch)
+                self.vectors.upsert(
+                    [c.id for c in batch_chunks],
+                    [c.doc_id for c in batch_chunks],
+                    batch,
+                    [c.metadata for c in batch_chunks],
+                )
                 offset += len(batch)
             self.bm25.add((c.id, c.indexed_text) for c in new_chunks)
             for c in new_chunks:
@@ -95,6 +116,7 @@ class Index:
                 self._doc_chunks.setdefault(c.doc_id, []).append(c.id)
             for doc in docs:  # a document that produced no chunks is still known
                 self._doc_chunks.setdefault(doc.id, [])
+            self._generation += 1
         log.info("ingested %d documents (%d chunks, %d replaced)", len(docs), len(new_chunks), len(replaced))
         return IngestResult(documents=len(docs), chunks=len(new_chunks), replaced=len(replaced))
 
@@ -112,6 +134,7 @@ class Index:
             self._chunks.pop(cid, None)
         for d in doc_ids:
             self._doc_chunks.pop(d, None)
+        self._generation += 1
         return len(doc_ids)
 
     # -- persistence ---------------------------------------------------------
@@ -153,7 +176,10 @@ class Index:
             self._doc_chunks = {d: list(ids) for d, ids in manifest["documents"].items()}
             self.bm25.add((c.id, c.indexed_text) for c in chunks)
             if isinstance(self.vectors, InMemoryVectorStore) and self.vectors.count() == 0:
-                self.vectors = InMemoryVectorStore.load(directory, self.embedder.dim)
+                self.vectors = InMemoryVectorStore.load(
+                    directory, self.embedder.dim, {c.id: c.metadata for c in chunks}
+                )
+            self._generation += 1
         if self.vectors.count() != len(self._chunks):
             log.warning(
                 "vector store holds %d vectors for %d chunks; re-ingest to repair",

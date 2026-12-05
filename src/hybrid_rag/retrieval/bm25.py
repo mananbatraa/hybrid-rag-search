@@ -88,9 +88,13 @@ class BM25Index:
                 acc[item_id] = acc.get(item_id, 0.0) + idf * tf * (k1 + 1.0) / (tf + norm)
         return acc
 
-    def search(self, query: str, k: int = 10) -> list[tuple[str, float]]:
-        """Top-``k`` ``(id, score)`` pairs, best first; ties broken by id for determinism."""
+    def search(self, query: str, k: int = 10, allow: Callable[[str], bool] | None = None) -> list[tuple[str, float]]:
+        """Top-``k`` ``(id, score)`` pairs, best first; ties broken by id for determinism.
+
+        ``allow`` pre-filters candidates (e.g. a metadata filter) before top-k selection.
+        """
         if k <= 0:
             return []
         scored = self.scores(query)
-        return heapq.nsmallest(k, scored.items(), key=lambda kv: (-kv[1], kv[0]))
+        items = scored.items() if allow is None else ((i, s) for i, s in scored.items() if allow(i))
+        return heapq.nsmallest(k, items, key=lambda kv: (-kv[1], kv[0]))

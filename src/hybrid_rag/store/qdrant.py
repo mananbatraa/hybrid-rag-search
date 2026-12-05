@@ -1,15 +1,22 @@
-"""Qdrant-backed vector store (HNSW, cosine). Works against a server or ``:memory:``."""
+"""Qdrant-backed vector store (HNSW, cosine). Works against a server or ``:memory:``.
+
+Each point's payload holds ``chunk_id``, ``doc_id`` and the document metadata under
+``metadata``; :class:`MetadataFilter` is translated to a native Qdrant filter so
+filtering happens inside the HNSW search (filterable HNSW), not after it.
+"""
 
 from __future__ import annotations
 
 import uuid
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from qdrant_client import QdrantClient
 from qdrant_client.http import models as qm
 
 from hybrid_rag.embeddings import Matrix, Vector
+from hybrid_rag.retrieval.filters import MetadataFilter
 
 _NAMESPACE = uuid.UUID("6f1c3a52-4d0b-4b8e-9a77-1c2f0e9d8b31")
 
@@ -17,6 +24,29 @@ _NAMESPACE = uuid.UUID("6f1c3a52-4d0b-4b8e-9a77-1c2f0e9d8b31")
 def point_id(chunk_id: str) -> str:
     """Qdrant ids must be UUIDs or integers; derive a stable UUID from the chunk id."""
     return str(uuid.uuid5(_NAMESPACE, chunk_id))
+
+
+def to_qdrant_filter(flt: MetadataFilter) -> qm.Filter:
+    must: list[qm.Condition] = []
+    if flt.doc_ids is not None:
+        # An empty allow-list must match nothing; MatchAny([]) would be rejected.
+        must.append(qm.FieldCondition(key="doc_id", match=qm.MatchAny(any=sorted(flt.doc_ids) or [""])))
+    for key, values in flt.equals:
+        field = f"metadata.{key}"
+        if len(values) == 1:
+            must.append(qm.FieldCondition(key=field, match=qm.MatchValue(value=values[0])))
+        elif all(isinstance(v, str) for v in values) or all(
+            isinstance(v, int) and not isinstance(v, bool) for v in values
+        ):
+            must.append(qm.FieldCondition(key=field, match=qm.MatchAny(any=list(values))))
+        else:  # mixed types: OR of single-value matches
+            should: list[qm.Condition] = [qm.FieldCondition(key=field, match=qm.MatchValue(value=v)) for v in values]
+            must.append(qm.Filter(should=should))
+    for key, rng in flt.ranges:
+        must.append(
+            qm.FieldCondition(key=f"metadata.{key}", range=qm.Range(gt=rng.gt, gte=rng.gte, lt=rng.lt, lte=rng.lte))
+        )
+    return qm.Filter(must=must)
 
 
 class QdrantVectorStore:
@@ -55,14 +85,27 @@ class QdrantVectorStore:
     def count(self) -> int:
         return int(self.client.count(self.collection, exact=True).count)
 
-    def upsert(self, ids: Sequence[str], doc_ids: Sequence[str], vectors: Matrix) -> None:
-        if not len(ids) == len(doc_ids) == len(vectors):
-            raise ValueError("ids, doc_ids and vectors must have the same length")
+    def upsert(
+        self,
+        ids: Sequence[str],
+        doc_ids: Sequence[str],
+        vectors: Matrix,
+        metadata: Sequence[Mapping[str, Any]] | None = None,
+    ) -> None:
+        metas: Sequence[Mapping[str, Any]] = metadata if metadata is not None else [{}] * len(ids)
+        if not len(ids) == len(doc_ids) == len(vectors) == len(metas):
+            raise ValueError("ids, doc_ids, vectors and metadata must have the same length")
         for start in range(0, len(ids), self.batch_size):
             end = start + self.batch_size
             points = [
-                qm.PointStruct(id=point_id(cid), vector=vec.tolist(), payload={"chunk_id": cid, "doc_id": did})
-                for cid, did, vec in zip(ids[start:end], doc_ids[start:end], vectors[start:end], strict=True)
+                qm.PointStruct(
+                    id=point_id(cid),
+                    vector=vec.tolist(),
+                    payload={"chunk_id": cid, "doc_id": did, "metadata": dict(meta)},
+                )
+                for cid, did, vec, meta in zip(
+                    ids[start:end], doc_ids[start:end], vectors[start:end], metas[start:end], strict=True
+                )
             ]
             self.client.upsert(self.collection, points=points, wait=True)
 
@@ -72,8 +115,14 @@ class QdrantVectorStore:
         flt = qm.Filter(must=[qm.FieldCondition(key="doc_id", match=qm.MatchAny(any=list(doc_ids)))])
         self.client.delete(self.collection, points_selector=qm.FilterSelector(filter=flt), wait=True)
 
-    def search(self, query: Vector, k: int) -> list[tuple[str, float]]:
+    def search(self, query: Vector, k: int, flt: MetadataFilter | None = None) -> list[tuple[str, float]]:
         if k <= 0:
             return []
-        res = self.client.query_points(self.collection, query=query.tolist(), limit=k, with_payload=["chunk_id"])
+        res = self.client.query_points(
+            self.collection,
+            query=query.tolist(),
+            query_filter=to_qdrant_filter(flt) if flt is not None else None,
+            limit=k,
+            with_payload=["chunk_id"],
+        )
         return [(str((p.payload or {})["chunk_id"]), float(p.score)) for p in res.points]
