@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     rrf_k: int = Field(default=60, ge=0)
     candidate_k: int = Field(default=50, gt=0)
     default_k: int = Field(default=8, gt=0, le=100)
+    cache_size: int = Field(default=256, ge=0, description="LRU entries of search results; 0 disables")
 
     anthropic_model: str = DEFAULT_MODEL
     answer_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"

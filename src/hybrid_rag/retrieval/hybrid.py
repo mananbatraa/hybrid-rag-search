@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
+from collections.abc import Hashable
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 
 from hybrid_rag.index import Index
 from hybrid_rag.models import SearchHit
+from hybrid_rag.retrieval.filters import MetadataFilter
 from hybrid_rag.retrieval.fusion import reciprocal_rank_fusion, weighted_score_fusion
 from hybrid_rag.retrieval.rerank import Reranker
 
@@ -37,26 +41,112 @@ class RetrievalConfig:
     def with_overrides(self, **kwargs: object) -> RetrievalConfig:
         return replace(self, **{k: v for k, v in kwargs.items() if v is not None})  # type: ignore[arg-type]
 
+    def cache_key(self) -> tuple[Hashable, ...]:
+        return (
+            self.mode,
+            self.fusion,
+            self.rrf_k,
+            self.candidate_k,
+            tuple(sorted(self.weights.items())),
+            self.rerank,
+            self.rerank_top_n,
+        )
+
+
+class SearchCache:
+    """Thread-safe LRU of search results.
+
+    Keys include the index generation, so any ingest or delete makes every earlier
+    entry unreachable (they age out of the LRU) instead of serving stale hits.
+    Results are copied on the way in and out because :class:`SearchHit` is mutable.
+    """
+
+    def __init__(self, maxsize: int = 256) -> None:
+        if maxsize < 0:
+            raise ValueError("maxsize must be >= 0")
+        self.maxsize = maxsize
+        self.hits = 0
+        self.misses = 0
+        self._data: OrderedDict[Hashable, list[SearchHit]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    @staticmethod
+    def _copy(hits: list[SearchHit]) -> list[SearchHit]:
+        return [replace(h, ranks=dict(h.ranks)) for h in hits]
+
+    def get(self, key: Hashable) -> list[SearchHit] | None:
+        with self._lock:
+            found = self._data.get(key)
+            if found is None:
+                self.misses += 1
+                return None
+            self._data.move_to_end(key)
+            self.hits += 1
+            return self._copy(found)
+
+    def put(self, key: Hashable, hits: list[SearchHit]) -> None:
+        if self.maxsize == 0:
+            return
+        with self._lock:
+            self._data[key] = self._copy(hits)
+            self._data.move_to_end(key)
+            while len(self._data) > self.maxsize:
+                self._data.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._data.clear()
+
 
 class HybridRetriever:
-    def __init__(self, index: Index, config: RetrievalConfig | None = None, reranker: Reranker | None = None) -> None:
+    def __init__(
+        self,
+        index: Index,
+        config: RetrievalConfig | None = None,
+        reranker: Reranker | None = None,
+        cache: SearchCache | None = None,
+    ) -> None:
         self.index = index
         self.config = config or RetrievalConfig()
         self.reranker = reranker
+        self.cache = cache
 
-    def search(self, query: str, k: int = 10, config: RetrievalConfig | None = None) -> list[SearchHit]:
+    def search(
+        self,
+        query: str,
+        k: int = 10,
+        config: RetrievalConfig | None = None,
+        flt: MetadataFilter | None = None,
+    ) -> list[SearchHit]:
+        """Top-``k`` hits for ``query``; ``flt`` restricts every retriever to matching chunks."""
         cfg = config or self.config
         if k <= 0 or not query.strip():
             return []
         if cfg.rerank and self.reranker is None:
             raise ValueError("reranking requested but no reranker is configured")
-        depth = max(cfg.candidate_k, k)
+        if flt is not None and flt.doc_ids is not None and not flt.doc_ids:
+            return []
+        key = (self.index.generation, query, k, cfg.cache_key(), flt)
+        if self.cache is not None:
+            cached = self.cache.get(key)
+            if cached is not None:
+                return cached
+        hits = self._search(query, k, cfg, flt)
+        if self.cache is not None:
+            self.cache.put(key, hits)
+        return hits
 
+    def _search(self, query: str, k: int, cfg: RetrievalConfig, flt: MetadataFilter | None) -> list[SearchHit]:
+        depth = max(cfg.candidate_k, k)
         lists: dict[str, list[tuple[str, float]]] = {}
         if cfg.mode in (SearchMode.BM25, SearchMode.HYBRID):
-            lists["bm25"] = self.index.bm25.search(query, depth)
+            allow = self.index.chunk_filter(flt) if flt is not None else None
+            lists["bm25"] = self.index.bm25.search(query, depth, allow)
         if cfg.mode in (SearchMode.DENSE, SearchMode.HYBRID):
-            lists["dense"] = self.index.vectors.search(self.index.embedder.embed_query(query), depth)
+            lists["dense"] = self.index.vectors.search(self.index.embedder.embed_query(query), depth, flt)
 
         ranks = {name: {cid: r for r, (cid, _) in enumerate(res, 1)} for name, res in lists.items()}
         if cfg.mode is SearchMode.HYBRID:
