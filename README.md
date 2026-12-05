@@ -193,8 +193,56 @@ reranking earn their keep.
 ### Results: bge-small + MiniLM cross-encoder
 
 <!-- real-model-results -->
-Produced by the `eval` job in CI (downloadable as the `eval-results` artifact and shown in the
-job summary); this section is updated from that output.
+Embeddings `BAAI/bge-small-en-v1.5` (384-d), reranker `Xenova/ms-marco-MiniLM-L-6-v2` on the top 30
+fused candidates, markdown chunker at 160 words. Produced by the `eval` CI job on a 4-vCPU GitHub
+runner (CPU only, ONNX runtime); latency is per query and includes query embedding and reranking.
+
+**SciFact** (BEIR; 5,183 abstracts -> 9,373 chunks, 300 queries):
+
+| Configuration | recall@5 | recall@10 | mrr@10 | ndcg@10 | hit@1 | p50 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| BM25 | 0.714 | 0.770 | 0.612 | 0.647 | 0.523 | 1.2 |
+| Dense (bge-small) | 0.779 | 0.848 | 0.684 | 0.719 | 0.600 | 29.9 |
+| Hybrid (weighted) | **0.783** | **0.856** | **0.695** | **0.729** | **0.607** | 29.9 |
+| Hybrid (RRF) | 0.782 | 0.847 | 0.680 | 0.713 | 0.597 | 33.8 |
+| Hybrid (RRF) + rerank | 0.775 | 0.849 | 0.678 | 0.714 | 0.590 | 1904.7 |
+
+**Handbook** (35 docs -> 141 chunks, 60 queries):
+
+| Configuration | recall@5 | recall@10 | mrr@10 | ndcg@10 | hit@1 | p50 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| BM25 | 0.935 | 0.965 | **0.972** | 0.951 | **0.967** | 0.1 |
+| Dense (bge-small) | 0.915 | 0.953 | 0.898 | 0.881 | 0.850 | 5.4 |
+| Hybrid (weighted) | 0.932 | 0.978 | 0.955 | 0.939 | 0.933 | 5.4 |
+| Hybrid (RRF) | 0.924 | **0.992** | 0.963 | 0.943 | 0.950 | 5.6 |
+| Hybrid (RRF) + rerank | **0.953** | 0.983 | 0.971 | **0.956** | 0.950 | 674.5 |
+
+Chunking strategies on the handbook (Hybrid RRF, bge-small):
+
+| Chunker | recall@5 | recall@10 | mrr@10 | ndcg@10 | hit@1 |
+|---|---:|---:|---:|---:|---:|
+| fixed 160w / 32w overlap | **0.979** | 0.979 | 0.958 | 0.943 | 0.917 |
+| sentence 160w | 0.944 | 0.974 | **0.967** | 0.935 | **0.950** |
+| markdown 160w | 0.924 | **0.992** | 0.963 | 0.943 | **0.950** |
+| markdown 80w | 0.915 | **0.992** | 0.963 | **0.944** | **0.950** |
+| markdown 320w | 0.924 | **0.992** | 0.963 | 0.943 | **0.950** |
+
+What the numbers say:
+
+- **Hybrid beats either retriever alone on SciFact** (nDCG@10 0.729 vs 0.719 dense and 0.647 BM25;
+  recall@10 0.856 vs 0.848 and 0.770). The single-retriever baselines line up with published BEIR
+  numbers for SciFact (BM25 about 0.665, bge-small about 0.72), which is a check on the harness itself.
+- **Weighted fusion edged out RRF on SciFact**, while RRF won recall@10 on the handbook. The gap is
+  small either way; RRF stays the default because it needs no per-dataset weight tuning.
+- **Reranking is not free and not always a win.** The MS MARCO MiniLM cross-encoder lifts the top of
+  the list on the handbook (nDCG@10 0.943 -> 0.956) but slightly hurts on SciFact, whose
+  claim-verification queries are out of domain for a web-search reranker, and it costs about 0.7 s
+  (handbook) to 1.9 s (long abstracts) per query on CPU. It is therefore off by default
+  (`RAG_RERANKER=cross-encoder` to enable) and worth re-testing with a stronger model such as
+  `BAAI/bge-reranker-base`.
+- **The handbook is near its ceiling for BM25**: its keyword queries favour lexical search and most
+  documents fit in one or two chunks, so chunk size barely matters there. SciFact is the more
+  informative benchmark; a harder, longer-document handbook split is on the roadmap.
 <!-- /real-model-results -->
 
 ## Design decisions

@@ -29,12 +29,18 @@ Test status: 116 passed, 3 skipped locally (Qdrant server test and 2 real-model 
 in CI). Verified locally against a real Qdrant 1.20.3 container: server test passes, API smoke
 test passes, index survives an API restart. ruff and mypy --strict clean.
 
+CI (run 47550940172): all 4 jobs green (lint, test incl. Qdrant server, eval incl. real-model tests,
+docker compose smoke). Real-model benchmark tables copied into the README from the eval job log
+(artifact downloads are blocked by the sandbox proxy; `gh api .../jobs/<id>/logs` works).
+SciFact: hybrid weighted nDCG@10 0.729 > dense 0.719 > BM25 0.647; MiniLM reranking does not help
+on SciFact and costs ~1.9 s/query on CPU. The SciFact step takes ~30 min (embedding on CPU).
+
 Sandbox notes: Hugging Face and the BEIR download host are blocked here, so real-model tests and
 benchmarks only run in CI. The Dockerfile cannot be built in the sandbox (package downloads), CI
 builds it.
 
 Next steps:
-- Copy the CI `eval-results` (bge-small + MiniLM, handbook + SciFact) into the README tables.
+- Try `BAAI/bge-reranker-base` and a smaller rerank_top_n; report rerank latency vs gain.
 - Harder handbook queries / longer multi-section docs so chunking choices matter more
   (currently most docs fit in one or two chunks and BM25 is near ceiling).
 - Query-time metadata filters, streaming `/answer` (SSE), and a retrieval cache.
