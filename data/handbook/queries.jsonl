@@ -1,0 +1,60 @@
+{"_id": "q01", "text": "what does SQLSTATE 40001 serialization_failure mean"}
+{"_id": "q02", "text": "max.poll.interval.ms exceeded consumer kicked out of group"}
+{"_id": "q03", "text": "InstallSnapshot RPC chunked offset"}
+{"_id": "q04", "text": "traceparent header format"}
+{"_id": "q05", "text": "SELECT FOR UPDATE SKIP LOCKED relay"}
+{"_id": "q06", "text": "XFetch probabilistic early expiration formula"}
+{"_id": "q07", "text": "prevLogIndex prevLogTerm consistency check"}
+{"_id": "q08", "text": "PostgreSQL VACUUM table bloat xmin xmax"}
+{"_id": "q09", "text": "ef_search ef_construction M parameters"}
+{"_id": "q10", "text": "429 Too Many Requests Retry-After header"}
+{"_id": "q11", "text": "fsyncgate PostgreSQL fsync error cleared"}
+{"_id": "q12", "text": "synchronous_commit off risk"}
+{"_id": "q13", "text": "GCRA theoretical arrival time"}
+{"_id": "q14", "text": "Idempotency-Key header 422 different body"}
+{"_id": "q15", "text": "X25519 key share ClientHello"}
+{"_id": "q16", "text": "JWKS RS256 exp audience validation"}
+{"_id": "q17", "text": "k1 and b parameters BM25"}
+{"_id": "q18", "text": "RRF constant k=60 Cormack"}
+{"_id": "q19", "text": "G-Counter PN-Counter OR-Set"}
+{"_id": "q20", "text": "singleflight Go duplicate suppression"}
+{"_id": "q21", "text": "how do I stop all my clients from retrying at exactly the same moment after an outage"}
+{"_id": "q22", "text": "two doctors both go off call because each saw the other was on call"}
+{"_id": "q23", "text": "why can't I just write to the database and then publish to the message broker"}
+{"_id": "q24", "text": "how can a client safely retry a payment request after a timeout without charging twice"}
+{"_id": "q25", "text": "what should happen to a message that keeps crashing my consumer"}
+{"_id": "q26", "text": "how does a node that was cut off from the network avoid disrupting the cluster when it comes back"}
+{"_id": "q27", "text": "undo the earlier steps when a multi-service business process fails halfway"}
+{"_id": "q28", "text": "what happens when a popular cached item expires and thousands of requests miss together"}
+{"_id": "q29", "text": "how do I tell whether two updates happened concurrently or one caused the other"}
+{"_id": "q30", "text": "merge edits from offline devices automatically without conflicts"}
+{"_id": "q31", "text": "page me when we are burning through our reliability target too fast"}
+{"_id": "q32", "text": "stop calling a dependency that keeps failing so it can recover"}
+{"_id": "q33", "text": "add or remove a cache server without moving almost every key"}
+{"_id": "q34", "text": "cheaply rule out that a key exists before reading from disk"}
+{"_id": "q35", "text": "storage engine that turns random writes into sequential writes"}
+{"_id": "q36", "text": "make sure a committed transaction survives a power failure"}
+{"_id": "q37", "text": "keep readers from blocking writers in a database"}
+{"_id": "q38", "text": "a stolen refresh token gets used again"}
+{"_id": "q39", "text": "why recorded encrypted traffic stays safe even if the server key leaks later"}
+{"_id": "q40", "text": "my queue keeps growing and latency explodes under load"}
+{"_id": "q41", "text": "follow one user request across many microservices"}
+{"_id": "q42", "text": "a coordinator crashes after participants voted yes and they are stuck holding locks"}
+{"_id": "q43", "text": "search that matches exact error codes and also synonyms"}
+{"_id": "q44", "text": "combine results from keyword search and embedding search when scores are on different scales"}
+{"_id": "q45", "text": "model that reads the query and passage together to rescore the top results"}
+{"_id": "q46", "text": "how big should the pieces of my documents be before embedding them"}
+{"_id": "q47", "text": "approximate nearest neighbour search graph structure like a skip list"}
+{"_id": "q48", "text": "too many clients exceeding the limit at the boundary between two minutes"}
+{"_id": "q49", "text": "allow short bursts but cap the average request rate"}
+{"_id": "q50", "text": "the leader serving reads after it was replaced without knowing it"}
+{"_id": "q51", "text": "Raft log grows forever, how is it compacted"}
+{"_id": "q52", "text": "difference between Paxos and Raft"}
+{"_id": "q53", "text": "Kafka exactly-once offsets transactions"}
+{"_id": "q54", "text": "replay messages from the DLQ after fixing the bug"}
+{"_id": "q55", "text": "leveled versus size-tiered compaction"}
+{"_id": "q56", "text": "B-tree page split crash recovery"}
+{"_id": "q57", "text": "cache-aside delete versus update on write"}
+{"_id": "q58", "text": "head sampling versus tail sampling of traces"}
+{"_id": "q59", "text": "why does a Raft voter reject a candidate with a shorter log"}
+{"_id": "q60", "text": "add structure and headings as context to chunks"}
