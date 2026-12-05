@@ -6,6 +6,7 @@ collapsed to a document ranking (first occurrence wins) before scoring.
 
 from __future__ import annotations
 
+import logging
 import statistics
 import time
 from collections.abc import Sequence
@@ -18,6 +19,8 @@ from hybrid_rag.index import Index
 from hybrid_rag.ingest.chunking import make_chunker
 from hybrid_rag.retrieval.hybrid import Fusion, HybridRetriever, RetrievalConfig, SearchMode
 from hybrid_rag.retrieval.rerank import Reranker
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -85,7 +88,15 @@ def evaluate_retrieval(
         key = (cfg.chunker, cfg.chunk_size, cfg.chunk_overlap)
         if key not in indexes:
             index = Index(make_chunker(cfg.chunker, cfg.chunk_size, cfg.chunk_overlap), embedder)
+            started = time.perf_counter()
             index.ingest(dataset.corpus)
+            log.info(
+                "indexed %d chunks (%s/%d) in %.1fs",
+                index.chunk_count,
+                cfg.chunker,
+                cfg.chunk_size,
+                time.perf_counter() - started,
+            )
             indexes[key] = index
         retriever = HybridRetriever(
             indexes[key],
@@ -112,6 +123,7 @@ def evaluate_retrieval(
             per_query[qid] = m
         metric_names = next(iter(per_query.values())).keys() if per_query else []
         means = {name: statistics.fmean(q[name] for q in per_query.values()) for name in metric_names}
+        log.info("%s: %d queries in %.1fs", cfg.name, len(queries), sum(latencies) / 1000)
         results.append(EvalResult(cfg, means, _percentile(latencies, 50), _percentile(latencies, 95), per_query))
     return results
 

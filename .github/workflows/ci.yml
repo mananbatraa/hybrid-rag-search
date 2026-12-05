@@ -52,6 +52,7 @@ jobs:
   # Real models: embedding + cross-encoder tests and the benchmark tables in the README.
   eval:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     env:
       FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.cache/fastembed
       RAG_TEST_MODELS: "1"
@@ -71,7 +72,9 @@ jobs:
         run: uv run hybrid-rag eval --dataset data/handbook --chunking --out results/handbook-hashing
       - name: Handbook benchmark (bge-small + MiniLM reranker)
         run: uv run hybrid-rag eval --dataset data/handbook --embedder fastembed --rerank --chunking --out results/handbook-bge
+      # About 30 minutes on a CPU runner (embedding 9k chunks + reranking), so not on pull requests.
       - name: SciFact benchmark (BEIR, bge-small + MiniLM reranker)
+        if: ${{ github.event_name != 'pull_request' }}
         run: |
           ./scripts/fetch_beir.sh scifact
           uv run hybrid-rag eval --dataset data/beir/scifact --embedder fastembed --rerank --out results/scifact-bge
