@@ -143,3 +143,26 @@ Next steps (two runs left; Dec 6 10:40 PM is the final polish run):
 - Optional: show `cited_sections` in a tiny HTML demo page or the OpenAPI example.
 - Maybe a weighted-fusion default for dense-heavy corpora is worth a note (SciFact multi-passage).
 - Final pass: README read-through, CI badge, check the docker smoke against Qdrant end to end.
+
+## Run 5 - Dec 6, 4:40 PM (Phoenix)
+
+Done:
+- Demo page at `/` (`src/hybrid_rag/api/static/index.html`, package data, no build step, no
+  third-party scripts, light/dark): search with mode / fusion / k / rerank / metadata filter
+  (`team=platform year>=2024 doc_id=raft`, parsed client-side into the API's filter), hit cards with
+  section ref and per-retriever rank badges, Ask streams `/answer/stream` via fetch + an SSE reader,
+  `[n]` markers link to the numbered source cards (out-of-range markers flagged while streaming),
+  cited sections and dropped citations after `done`, stream errors shown. `/?q=` searches on load.
+- `GET /documents` (limit/offset): id, title, chunk count, section refs, metadata
+  (`Index.documents()`).
+- Playwright (Python, pinned 1.63.0 to match the sandbox Chromium) browser tests against a live
+  uvicorn server with a fake streaming LLM: 9 tests. They skip only when no Chromium can launch;
+  CI installs Chromium and sets `RAG_REQUIRE_E2E=1` so they cannot skip there.
+- Smoke script also checks the demo page and `GET /documents`. README: Demo page section with
+  screenshot (`docs/demo-search.png`), endpoint table, diagram now says rerank top-10.
+
+Test status: 232 passed, 3 skipped locally (2 real-model tests, 1 Qdrant server test; all run in
+CI). ruff, ruff format, mypy --strict clean. API smoke test passed locally (in-memory store).
+
+Next steps (one run left, Dec 6 10:40 PM, final polish):
+- Confirm CI green incl. browser tests; README read-through; final ALL TESTS PASSING line.

@@ -10,7 +10,8 @@ character span), and an **evaluation harness** (recall@k,
 MRR, nDCG, complete@k for multi-passage questions, LLM-judged faithfulness, per-query error
 analysis) that produces the tables below.
 Query-time **metadata filters** run inside both retrievers, answers can **stream over SSE**, and
-repeated searches hit an index-versioned **LRU cache**.
+repeated searches hit an index-versioned **LRU cache**. A dependency-free **browser demo** at `/`
+shows each hit's BM25 and dense ranks, and streams cited answers with clickable `[n]` markers.
 
 The BM25 index, chunkers, fusion, metrics and citation handling are implemented from scratch;
 models (fastembed ONNX embeddings and cross-encoders), the vector database and the LLM sit behind
@@ -20,6 +21,7 @@ small protocols so every stage can be swapped and unit-tested without network ac
 
 - [Architecture](#architecture)
 - [Quick start](#quick-start)
+- [Demo page](#demo-page)
 - [HTTP API](#http-api)
 - [Configuration](#configuration)
 - [Evaluation](#evaluation)
@@ -44,7 +46,7 @@ flowchart LR
     K -->|miss| V2[Dense top-50<br/>Qdrant payload filter]
     B2 --> F[Reciprocal rank fusion]
     V2 --> F
-    F --> R[Cross-encoder rerank<br/>top-30, optional]
+    F --> R[Cross-encoder rerank<br/>top-10, optional]
     R --> H[Hits with per-retriever ranks]
     K -->|hit| H
     H --> L[Claude: answer with numbered sources]
@@ -108,6 +110,28 @@ uv run python scripts/smoke_api.py http://localhost:8000   # ingests the handboo
 RAG_EMBEDDER=fastembed RAG_RERANKER=cross-encoder docker compose up -d   # real models
 ```
 
+## Demo page
+
+`hybrid-rag serve` (or `docker compose up`) serves a single-file search page at
+[`http://localhost:8000/`](http://localhost:8000/): plain HTML, CSS and JavaScript shipped inside the
+package, no build step and no third-party scripts. It calls the same API as any other client:
+
+- **Search** shows the ranked chunks with their section (`doc#anchor`), the fused score, and where
+  each retriever ranked the chunk (`BM25 #4 · dense #10`), which makes it easy to see what fusion
+  rescued. Mode, fusion, `k`, reranking and a metadata filter (`team=platform year>=2024
+  doc_id=raft`) map onto the request body.
+- **Ask** streams `/answer/stream` over `fetch` (an `EventSource` cannot POST). Sources appear as
+  numbered cards first, then the answer text fills in; each `[n]` links to its card, a marker
+  pointing past the sources is flagged while streaming, and the final `done` event lists the cited
+  sections and any citations the server dropped. Without `ANTHROPIC_API_KEY` the button is disabled.
+- `/?q=...` runs a search on load, so a result can be shared as a link.
+
+![Demo page: hybrid search over the handbook, showing per-retriever ranks and section refs](docs/demo-search.png)
+
+The page is covered by Playwright tests in a real Chromium against a live uvicorn server with a fake
+streaming LLM (`tests/test_demo_e2e.py`): ranks and section refs, filters, reranking, streamed
+answers with citation links, partial-answer citation flags, and stream errors.
+
 ## HTTP API
 
 Interactive docs at `/docs`. Every response carries a `Server-Timing` header.
@@ -115,6 +139,7 @@ Interactive docs at `/docs`. Every response carries a `Server-Timing` header.
 | Method | Path | Purpose |
 |---|---|---|
 | `POST` | `/documents` | Ingest up to 1000 documents; re-ingesting an id replaces it |
+| `GET` | `/documents` | Indexed documents (`limit`/`offset`): title, chunk count, section refs, metadata |
 | `DELETE` | `/documents/{id}` | Remove a document from every index |
 | `POST` | `/search` | Ranked chunks; `mode` = `hybrid` / `bm25` / `dense`, `fusion` = `rrf` / `weighted`, `rerank` |
 | `POST` | `/answer` | Claude answer with citations (503 without credentials, 422 on refusal) |
@@ -487,12 +512,13 @@ What the numbers say:
   entries age out of the LRU. It matters most with reranking, where one query costs a cross-encoder
   pass over 10 candidates.
 - **Everything behind protocols** (`Embedder`, `VectorStore`, `Reranker`, `LLM`), so the full test
-  suite runs offline in about three seconds with fakes, while CI also exercises the real models.
+  suite runs offline in under ten seconds with fakes, while CI also exercises the real models.
 
 ## Testing
 
 ```bash
-uv run pytest -q                       # 220 tests, offline (3 more need Qdrant or model downloads)
+uv run pytest -q                       # 232 tests, offline (3 more need Qdrant or model downloads)
+uv run playwright install chromium     # once, for the demo page's browser tests (part of the 232)
 uv run ruff check src tests scripts && uv run ruff format --check src tests scripts
 uv run mypy                            # strict
 RAG_TEST_QDRANT_URL=http://localhost:6333 uv run pytest tests/test_vector_stores.py
@@ -502,7 +528,7 @@ RAG_TEST_MODELS=1 uv run pytest tests/test_models.py   # downloads bge-small + M
 CI runs lint and strict type checking, the test suite against a Qdrant service container, the
 real-model tests and benchmarks (handbook and SciFact), and a Docker Compose smoke test that ingests
 the handbook through the API, checks the top section (`doc#anchor`) for three queries and a
-metadata-filtered search against Qdrant,
+metadata-filtered search against Qdrant, the demo page and `GET /documents`,
 deletes a document and verifies the index
 survives an API restart.
 
@@ -516,10 +542,11 @@ src/hybrid_rag/
   generation/    llm.py (Claude, streaming), answer.py (prompt, citation parsing, answer events)
   eval/          metrics.py, dataset.py (BEIR), passages.py (section-level qrels),
                  retrieval.py (+ per-query comparison), latency.py (cache), faithfulness.py
-  api/           app.py, schemas.py
+  api/           app.py, schemas.py, static/index.html (demo page)
   markdown.py    heading parser + GitHub-style anchors (chunking and passage eval)
   embeddings.py  index.py  service.py  config.py  cli.py
 data/handbook/   labeled evaluation set (docs/, corpus.jsonl, queries.jsonl, qrels/)
 data/handbook-chapters/   same docs as 7 long chapters, judged per section
 scripts/         build_handbook_dataset.py, fetch_beir.sh, smoke_api.py
+docs/            screenshots
 ```
