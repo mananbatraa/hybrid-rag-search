@@ -32,6 +32,7 @@ dev = [
     "httpx>=0.29.0",
     "hypothesis>=6.170.29",
     "mypy>=2.4.1",
+    "playwright==1.63.0",
     "pytest>=9.2.0",
     "ruff>=0.17.6",
 ]

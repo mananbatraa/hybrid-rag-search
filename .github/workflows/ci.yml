@@ -34,12 +34,15 @@ jobs:
         ports: ["6333:6333"]
     env:
       RAG_TEST_QDRANT_URL: http://localhost:6333
+      RAG_REQUIRE_E2E: "1"  # the demo page's browser tests must run here, never skip
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
       - run: uv sync --locked --all-extras
+      - name: Install Chromium for the demo page tests
+        run: uv run playwright install --with-deps chromium
       - name: Wait for Qdrant
         run: |
           for i in $(seq 1 30); do curl -fs http://localhost:6333/healthz && exit 0; sleep 2; done; exit 1
