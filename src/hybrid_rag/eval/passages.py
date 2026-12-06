@@ -14,22 +14,25 @@ large or misaligned chunks are not rewarded for touching many sections.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
+from hybrid_rag.markdown import markdown_headings, slugify
 from hybrid_rag.models import Chunk, Document
 
-_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$", re.MULTILINE)
-_FENCE_RE = re.compile(r"^(```|~~~)", re.MULTILINE)
-_SLUG_STRIP_RE = re.compile(r"[^a-z0-9]+")
+__all__ = [
+    "SEPARATOR",
+    "PassageMap",
+    "Section",
+    "is_passage_id",
+    "judged_units",
+    "markdown_headings",
+    "sections",
+    "slugify",
+    "split_passage_id",
+]
 
 SEPARATOR = "#"
-
-
-def slugify(heading: str) -> str:
-    """GitHub-style anchor: lowercase, runs of other characters become one hyphen."""
-    return _SLUG_STRIP_RE.sub("-", heading.lower()).strip("-")
 
 
 def is_passage_id(unit: str) -> bool:
@@ -48,19 +51,6 @@ class Section:
     level: int
     start: int
     end: int
-
-
-def markdown_headings(text: str) -> list[tuple[int, int, str]]:
-    """(offset, level, heading text) for every heading outside fenced code blocks."""
-    fences = [m.start() for m in _FENCE_RE.finditer(text)]
-    fenced = list(zip(fences[::2], fences[1::2], strict=False))
-    if len(fences) % 2:
-        fenced.append((fences[-1], len(text)))
-    return [
-        (m.start(), len(m.group(1)), m.group(2).strip())
-        for m in _HEADING_RE.finditer(text)
-        if not any(a <= m.start() < b for a, b in fenced)
-    ]
 
 
 def sections(doc: Document, max_level: int) -> list[Section]:

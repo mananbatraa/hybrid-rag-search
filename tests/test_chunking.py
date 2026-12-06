@@ -12,7 +12,7 @@ from hybrid_rag.ingest.chunking import (
     SentenceChunker,
     make_chunker,
 )
-from hybrid_rag.models import Document
+from hybrid_rag.models import Chunk, Document
 
 
 def _words(n: int, prefix: str = "w") -> str:
@@ -147,3 +147,47 @@ def test_every_word_is_covered_and_offsets_valid(text: str, size: int, strategy:
         if m.start() in heading_lines:
             continue
         assert m.start() in covered, (m.group(), text)
+
+
+def test_markdown_chunker_records_section_anchor_and_path() -> None:
+    text = (
+        "# Guide\n\nIntro text.\n\n## Caching & TTLs\n\nCache stuff.\n\n"
+        "### Invalidation\n\nTTL stuff.\n\n## Queues\n\nQueue stuff."
+    )
+    chunks = MarkdownChunker(size=50).chunk(Document("g", text, title="Guide"))
+    by_text = {c.text: c for c in chunks}
+    # The document-title heading is not a section: the intro links to the document.
+    assert by_text["Intro text."].anchor == "" and by_text["Intro text."].ref == "g"
+    assert by_text["Intro text."].section == ""
+    assert by_text["Cache stuff."].ref == "g#caching-ttls"
+    assert by_text["Cache stuff."].section == "Caching & TTLs"
+    assert by_text["TTL stuff."].ref == "g#invalidation"
+    assert by_text["TTL stuff."].section == "Caching & TTLs > Invalidation"
+    assert by_text["Queue stuff."].ref == "g#queues"
+
+
+def test_markdown_chunker_dedupes_repeated_anchors_like_github() -> None:
+    text = "## Setup\n\nFirst.\n\n## Usage\n\nUse.\n\n## Setup\n\nSecond.\n\n## Setup\n\nThird."
+    chunks = MarkdownChunker(size=50).chunk(Document("d", text))
+    assert [c.anchor for c in chunks] == ["setup", "usage", "setup-1", "setup-2"]
+
+
+def test_section_anchor_survives_long_sections_split_into_many_chunks() -> None:
+    body = " ".join(f"Sentence number {i} is here." for i in range(40))
+    chunks = MarkdownChunker(size=30).chunk(Document("d", f"# D\n\n## Long part\n\n{body}", title="D"))
+    assert len(chunks) > 3
+    assert {c.ref for c in chunks} == {"d#long-part"}
+
+
+@pytest.mark.parametrize("strategy", ["fixed", "sentence"])
+def test_non_markdown_chunkers_have_no_anchor(strategy: str) -> None:
+    chunks = make_chunker(strategy, 20, 2).chunk(Document("d", "## H\n\n" + _words(50), title="T"))
+    assert chunks and all(c.anchor == "" and c.ref == "d" and c.section == "" for c in chunks)
+
+
+def test_chunk_round_trips_anchor_and_loads_old_records() -> None:
+    chunk = MarkdownChunker(size=50).chunk(Document("g", "# G\n\n## Part\n\nText.", title="G"))[0]
+    assert Chunk.from_dict(chunk.to_dict()) == chunk
+    old = chunk.to_dict()
+    del old["anchor"]  # indexes saved before anchors existed
+    assert Chunk.from_dict(old).anchor == ""

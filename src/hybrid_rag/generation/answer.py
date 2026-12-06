@@ -3,7 +3,10 @@
 Retrieved chunks are shown to the model as numbered sources. The model cites them
 inline as ``[1]`` or ``[1, 3]``; citations are parsed back, validated against the
 sources that were actually provided, and returned with the exact document span
-(``doc_id``, ``start``, ``end``) so a client can highlight the evidence.
+(``doc_id``, ``start``, ``end``) so a client can highlight the evidence, plus the
+section it sits in (``ref`` = ``doc_id#heading-anchor`` and the heading path), so a
+client can link to the section. :meth:`Answer.cited_sections` groups citation numbers
+by section: several chunks of one section collapse into a single reference.
 """
 
 from __future__ import annotations
@@ -38,6 +41,26 @@ class Citation:
     start: int
     end: int
     snippet: str
+    anchor: str = ""
+    """GitHub-style anchor of the cited chunk's innermost heading ("" for a document intro)."""
+    section: str = ""
+    """Heading path below the document title, e.g. ``Pre-vote > Check quorum``."""
+
+    @property
+    def ref(self) -> str:
+        return f"{self.doc_id}#{self.anchor}" if self.anchor else self.doc_id
+
+
+@dataclass(frozen=True, slots=True)
+class CitedSection:
+    """One cited section (or document intro) and the citation numbers pointing into it."""
+
+    ref: str
+    doc_id: str
+    anchor: str
+    title: str
+    section: str
+    numbers: list[int]
 
 
 @dataclass(slots=True)
@@ -51,6 +74,17 @@ class Answer:
     """False when the model said the answer is not in the sources."""
     invalid_citations: list[int] = field(default_factory=list)
     """Citation numbers the model produced that point at no provided source (stripped from ``text``)."""
+
+    def cited_sections(self) -> list[CitedSection]:
+        """Distinct cited sections in order of first citation, with their citation numbers."""
+        groups: dict[str, CitedSection] = {}
+        for c in self.citations:
+            group = groups.get(c.ref)
+            if group is None:
+                groups[c.ref] = CitedSection(c.ref, c.doc_id, c.anchor, c.title, c.section, [c.number])
+            else:
+                group.numbers.append(c.number)
+        return list(groups.values())
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,7 +143,9 @@ def parse_citations(text: str, hits: list[SearchHit]) -> tuple[str, list[Citatio
                 if n not in cited:
                     c = hits[n - 1].chunk
                     snippet = c.text if len(c.text) <= 300 else c.text[:297] + "..."
-                    cited[n] = Citation(n, c.id, c.doc_id, c.title, c.start, c.end, snippet)
+                    cited[n] = Citation(
+                        n, c.id, c.doc_id, c.title, c.start, c.end, snippet, anchor=c.anchor, section=c.section
+                    )
             elif n not in invalid:
                 invalid.append(n)
         return "[" + ", ".join(str(n) for n in dict.fromkeys(valid)) + "]" if valid else ""

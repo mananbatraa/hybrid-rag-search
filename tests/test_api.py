@@ -18,7 +18,7 @@ DOCS = [
     {
         "id": "raft",
         "title": "Raft",
-        "text": "# Raft\n\nA candidate needs votes from a majority to become leader.",
+        "text": "# Raft\n\n## Elections\n\nA candidate needs votes from a majority to become leader.",
         "metadata": {"team": "storage", "year": 2014, "tags": ["consensus"]},
     },
     {
@@ -71,7 +71,8 @@ def test_search(client: TestClient) -> None:
     body = r.json()
     assert body["mode"] == "hybrid"
     hit = body["hits"][0]
-    assert hit["doc_id"] == "raft" and hit["context"] == "Raft"
+    assert hit["doc_id"] == "raft" and hit["context"] == "Raft > Elections"
+    assert hit["ref"] == "raft#elections" and hit["section"] == "Elections"
     assert hit["text"].startswith("A candidate")
     assert set(hit["ranks"]) <= {"bm25", "dense"}
     assert "Server-Timing" in r.headers
@@ -115,6 +116,20 @@ def test_answer_with_citations(client: TestClient, service: RagService) -> None:
     assert body["citations"][0]["doc_id"] == "raft"
     assert body["invalid_citations"] == [5]
     assert len(body["sources"]) == 2
+    # Section-aware: the cited chunk sits under "## Elections" in the raft fixture.
+    cite = body["citations"][0]
+    assert cite["ref"] == "raft#elections" and cite["anchor"] == "elections" and cite["section"] == "Elections"
+    assert body["cited_sections"] == [
+        {
+            "ref": "raft#elections",
+            "doc_id": "raft",
+            "anchor": "elections",
+            "title": "Raft",
+            "section": "Elections",
+            "citations": [1],
+        }
+    ]
+    assert body["sources"][0]["ref"] == "raft#elections"
 
 
 class _FailingLLM(FakeLLM):

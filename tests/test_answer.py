@@ -119,3 +119,32 @@ def test_stream_error_propagates_after_partial() -> None:
     with pytest.raises(LLMRefusal):
         next(events)
     assert [e.text for e in seen if isinstance(e, DeltaEvent)] == ["ab", "cd", "ef"]
+
+
+def _section_hits() -> list[SearchHit]:
+    def hit(cid: str, anchor: str, context: str) -> SearchHit:
+        return SearchHit(Chunk(cid, "raft", f"text {cid}", 0, 0, 5, title="Raft", context=context, anchor=anchor), 1.0)
+
+    return [
+        hit("raft#0", "elections", "Raft > Elections"),
+        hit("raft#1", "pre-vote", "Raft > Elections > Pre-vote"),
+        hit("raft#2", "elections", "Raft > Elections"),
+        hit("raft#3", "", "Raft"),
+    ]
+
+
+def test_citations_carry_section_ref_and_heading_path() -> None:
+    _, cites, _ = parse_citations("A [2]. B [1]. C [4].", _section_hits())
+    assert [(c.ref, c.section) for c in cites] == [
+        ("raft#pre-vote", "Elections > Pre-vote"),
+        ("raft#elections", "Elections"),
+        ("raft", ""),
+    ]
+
+
+def test_cited_sections_group_chunks_of_one_section() -> None:
+    llm = FakeLLM("A [3]. B [2]. C [1, 3]. D [4].")
+    answer = AnswerGenerator(llm).answer("q", _section_hits())
+    groups = answer.cited_sections()
+    assert [(g.ref, g.numbers) for g in groups] == [("raft#elections", [3, 1]), ("raft#pre-vote", [2]), ("raft", [4])]
+    assert groups[0].section == "Elections" and groups[0].title == "Raft"

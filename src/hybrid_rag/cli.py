@@ -73,7 +73,8 @@ def _cmd_ask(args: argparse.Namespace) -> int:
     if answer.citations:
         print()
         for c in answer.citations:
-            print(f"[{c.number}] {c.doc_id} ({c.title}) chars {c.start}-{c.end}")
+            where = f"{c.title} > {c.section}" if c.section else c.title
+            print(f"[{c.number}] {c.ref} ({where}) chars {c.start}-{c.end}")
     return 0
 
 

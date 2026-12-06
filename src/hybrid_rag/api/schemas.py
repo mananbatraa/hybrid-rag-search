@@ -6,7 +6,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, model_validator
 
-from hybrid_rag.generation.answer import Answer
+from hybrid_rag.generation.answer import Answer, Citation
 from hybrid_rag.models import SearchHit
 from hybrid_rag.retrieval.filters import MetadataFilter
 from hybrid_rag.retrieval.hybrid import Fusion, SearchMode
@@ -91,7 +91,9 @@ class AnswerRequest(RetrievalOptions):
 class HitOut(BaseModel):
     chunk_id: str
     doc_id: str
+    ref: str = Field(description="`doc_id#heading-anchor`, or the doc id for text before any section heading")
     title: str
+    section: str = Field(description="heading path below the document title")
     context: str
     text: str
     start: int
@@ -106,7 +108,9 @@ class HitOut(BaseModel):
         return cls(
             chunk_id=c.id,
             doc_id=c.doc_id,
+            ref=c.ref,
             title=c.title,
+            section=c.section,
             context=c.context,
             text=c.text,
             start=c.start,
@@ -127,10 +131,39 @@ class CitationOut(BaseModel):
     number: int
     chunk_id: str
     doc_id: str
+    ref: str = Field(description="`doc_id#heading-anchor` (GitHub-style anchor), or the doc id")
+    anchor: str
     title: str
+    section: str = Field(description="heading path below the document title")
     start: int
     end: int
     snippet: str
+
+    @classmethod
+    def from_citation(cls, c: Citation) -> CitationOut:
+        return cls(
+            number=c.number,
+            chunk_id=c.chunk_id,
+            doc_id=c.doc_id,
+            ref=c.ref,
+            anchor=c.anchor,
+            title=c.title,
+            section=c.section,
+            start=c.start,
+            end=c.end,
+            snippet=c.snippet,
+        )
+
+
+class CitedSectionOut(BaseModel):
+    """A cited section with every citation number that points into it."""
+
+    ref: str
+    doc_id: str
+    anchor: str
+    title: str
+    section: str
+    citations: list[int]
 
 
 class AnswerResponse(BaseModel):
@@ -139,6 +172,7 @@ class AnswerResponse(BaseModel):
     grounded: bool
     model: str
     citations: list[CitationOut]
+    cited_sections: list[CitedSectionOut]
     sources: list[HitOut]
     invalid_citations: list[int]
 
@@ -149,7 +183,13 @@ class AnswerResponse(BaseModel):
             answer=a.text,
             grounded=a.grounded,
             model=a.model,
-            citations=[CitationOut(**{f: getattr(c, f) for f in CitationOut.model_fields}) for c in a.citations],
+            citations=[CitationOut.from_citation(c) for c in a.citations],
+            cited_sections=[
+                CitedSectionOut(
+                    ref=s.ref, doc_id=s.doc_id, anchor=s.anchor, title=s.title, section=s.section, citations=s.numbers
+                )
+                for s in a.cited_sections()
+            ],
             sources=[HitOut.from_hit(h) for h in a.sources],
             invalid_citations=a.invalid_citations,
         )

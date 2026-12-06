@@ -9,7 +9,8 @@ whitespace-delimited words, a cheap and model-agnostic proxy for tokens.
   sentence(s) over as overlap. Never cuts a sentence unless it alone is too long.
 * :class:`MarkdownChunker` - splits on headings first and prefixes every chunk with
   its heading path (``Title > Section > Subsection``) as context, then packs each
-  section with the sentence chunker.
+  section with the sentence chunker. Each chunk also records the GitHub-style anchor
+  of its innermost heading, so citations can point at ``doc#section``.
 """
 
 from __future__ import annotations
@@ -18,13 +19,12 @@ import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
+from hybrid_rag.markdown import heading_anchors, markdown_headings
 from hybrid_rag.models import Chunk, Document
 
 _WORD_RE = re.compile(r"\S+")
 # Sentence boundary: terminal punctuation followed by whitespace, or a blank line.
 _SENTENCE_END_RE = re.compile(r"(?<=[.!?])[\"')\]]*\s+|\n\s*\n")
-_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$", re.MULTILINE)
-_FENCE_RE = re.compile(r"^(```|~~~)", re.MULTILINE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,6 +32,8 @@ class Span:
     start: int
     end: int
     context: str = ""
+    anchor: str = ""
+    """GitHub-style anchor of the innermost heading the span sits under ("" if none)."""
 
 
 def _word_spans(text: str, offset: int = 0) -> list[tuple[int, int]]:
@@ -73,6 +75,7 @@ class Chunker(ABC):
                     end=end,
                     title=doc.title,
                     context=context,
+                    anchor=span.anchor,
                     metadata=dict(doc.metadata),
                 )
             )
@@ -181,16 +184,18 @@ class MarkdownChunker(Chunker):
         self._sentences = SentenceChunker(size, overlap_sentences)
 
     def spans(self, text: str, title: str) -> list[Span]:
-        headings = self._headings(text)
+        headings = markdown_headings(text)
+        anchors = heading_anchors(headings)
         out: list[Span] = []
-        path: list[tuple[int, str]] = []  # (level, heading text)
+        path: list[tuple[int, str, str]] = []  # (level, heading text, anchor)
         # Text before the first heading belongs to the document title.
-        boundaries = [(0, 0, "")] + [(m_start, level, h) for m_start, level, h in headings]
-        for idx, (pos, level, heading) in enumerate(boundaries):
+        boundaries = [(0, 0, "", "")]
+        boundaries += [(pos, level, h, a) for (pos, level, h), a in zip(headings, anchors, strict=True)]
+        for idx, (pos, level, heading, anchor) in enumerate(boundaries):
             if idx > 0:
                 while path and path[-1][0] >= level:
                     path.pop()
-                path.append((level, heading))
+                path.append((level, heading, anchor))
                 # Section body starts after the heading line.
                 line_end = text.find("\n", pos)
                 body_start = len(text) if line_end == -1 else line_end + 1
@@ -200,24 +205,12 @@ class MarkdownChunker(Chunker):
             if body_start >= body_end or not text[body_start:body_end].strip():
                 continue
             parts = [title] if title else []
-            parts.extend(h for _, h in path if h != title)
+            parts.extend(h for _, h, _ in path if h != title)
             context = " > ".join(parts)
-            out.extend(self._sentences.spans_in(text, body_start, body_end, context))
-        return out
-
-    @staticmethod
-    def _headings(text: str) -> list[tuple[int, int, str]]:
-        fenced: list[tuple[int, int]] = []
-        fences = [m.start() for m in _FENCE_RE.finditer(text)]
-        for a, b in zip(fences[::2], fences[1::2], strict=False):
-            fenced.append((a, b))
-        if len(fences) % 2:
-            fenced.append((fences[-1], len(text)))
-        out = []
-        for m in _HEADING_RE.finditer(text):
-            if any(a <= m.start() < b for a, b in fenced):
-                continue
-            out.append((m.start(), len(m.group(1)), m.group(2).strip()))
+            spans = self._sentences.spans_in(text, body_start, body_end, context)
+            # The document-title heading is not a section: its intro links to the document itself.
+            innermost = next((a for _, h, a in reversed(path) if h != title), "")
+            out.extend(Span(sp.start, sp.end, sp.context, innermost) for sp in spans)
         return out
 
 

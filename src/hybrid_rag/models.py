@@ -23,7 +23,8 @@ class Chunk:
     ``start``/``end`` are character offsets into the original document text, so a
     citation can always be traced back to the exact source span.
     ``context`` is a short prefix (title, section path) prepended for indexing and
-    for the LLM, but not part of the span itself.
+    for the LLM, but not part of the span itself. ``anchor`` is the GitHub-style
+    anchor of the innermost Markdown heading above the chunk ("" when there is none).
     """
 
     id: str
@@ -34,12 +35,26 @@ class Chunk:
     end: int
     title: str = ""
     context: str = ""
+    anchor: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
     def indexed_text(self) -> str:
         """Text used for both lexical and dense indexing."""
         return f"{self.context}\n{self.text}" if self.context else self.text
+
+    @property
+    def ref(self) -> str:
+        """``doc_id#anchor`` when the chunk sits under a heading, else the document id."""
+        return f"{self.doc_id}#{self.anchor}" if self.anchor else self.doc_id
+
+    @property
+    def section(self) -> str:
+        """Heading path below the document title (``Section > Subsection``), "" for the intro."""
+        parts = self.context.split(" > ") if self.context else []
+        if parts and self.title and parts[0] == self.title:
+            parts = parts[1:]
+        return " > ".join(parts)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -51,6 +66,7 @@ class Chunk:
             "end": self.end,
             "title": self.title,
             "context": self.context,
+            "anchor": self.anchor,
             "metadata": self.metadata,
         }
 
@@ -65,6 +81,7 @@ class Chunk:
             end=int(data["end"]),
             title=str(data.get("title", "")),
             context=str(data.get("context", "")),
+            anchor=str(data.get("anchor", "")),
             metadata=dict(data.get("metadata") or {}),
         )
 
