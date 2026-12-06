@@ -1,7 +1,8 @@
 """Retrieval evaluation: run every configuration over a labeled dataset.
 
-Retrieval works on chunks while relevance is judged per document, so chunk hits are
-collapsed to a document ranking (first occurrence wins) before scoring.
+Retrieval works on chunks while relevance is judged per document (or per section, for
+passage-level datasets), so chunk hits are collapsed to a ranking of judged units
+(first occurrence wins) before scoring.
 """
 
 from __future__ import annotations
@@ -53,6 +54,7 @@ DEFAULT_CONFIGS: tuple[EvalConfig, ...] = (
 
 CHUNKING_CONFIGS: tuple[EvalConfig, ...] = (
     EvalConfig("fixed 160w / 32w overlap", chunker="fixed", chunk_size=160, chunk_overlap=32),
+    EvalConfig("fixed 320w / 64w overlap", chunker="fixed", chunk_size=320, chunk_overlap=64),
     EvalConfig("sentence 160w", chunker="sentence", chunk_size=160),
     EvalConfig("markdown 160w", chunker="markdown", chunk_size=160),
     EvalConfig("markdown 80w", chunker="markdown", chunk_size=80),
@@ -109,10 +111,10 @@ def evaluate_retrieval(
         latencies: list[float] = []
         for qid, text in queries.items():
             start = time.perf_counter()
-            # Over-fetch chunks so that max_k distinct documents survive deduplication.
+            # Over-fetch chunks so that max_k distinct units survive deduplication.
             hits = retriever.search(text, max_k * 4)
             latencies.append((time.perf_counter() - start) * 1000)
-            ranked = dedupe([h.chunk.doc_id for h in hits])
+            ranked = dedupe([dataset.passages.unit(h.chunk) for h in hits])
             rel = dataset.qrels[qid]
             m: dict[str, float] = {}
             for k in ks:

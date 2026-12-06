@@ -7,16 +7,19 @@
 ```
 
 The bundled ``data/handbook`` dataset and BEIR datasets such as SciFact load the
-same way.
+same way. A corpus-id may also name a section, ``<doc id>#<heading slug>``, for
+passage-level judgements over long Markdown documents (``data/handbook-chapters``);
+see :mod:`hybrid_rag.eval.passages`.
 """
 
 from __future__ import annotations
 
 import csv
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from hybrid_rag.eval.passages import PassageMap, is_passage_id, judged_units
 from hybrid_rag.ingest.loaders import load_jsonl
 from hybrid_rag.models import Document
 
@@ -27,16 +30,27 @@ class EvalDataset:
     corpus: list[Document]
     queries: dict[str, str]
     qrels: dict[str, dict[str, int]]
-    """query id -> {doc id: graded relevance > 0}"""
+    """query id -> {doc id or ``doc#section``: graded relevance > 0}"""
+    passages: PassageMap = field(init=False, repr=False, compare=False)
+    """Maps retrieved chunks to judged units; a no-op for document-level qrels."""
 
     def __post_init__(self) -> None:
         doc_ids = {d.id for d in self.corpus}
         missing_q = set(self.qrels) - set(self.queries)
         if missing_q:
             raise ValueError(f"qrels reference unknown queries: {sorted(missing_q)[:5]}")
-        missing_d = {d for rel in self.qrels.values() for d in rel} - doc_ids
+        units = judged_units(self.qrels)
+        passage_units = {u for u in units if is_passage_id(u)}
+        if passage_units and passage_units != units:
+            raise ValueError("qrels mix document ids and section ids; judge one granularity per dataset")
+        missing_d = units - doc_ids - passage_units
         if missing_d:
             raise ValueError(f"qrels reference unknown documents: {sorted(missing_d)[:5]}")
+        object.__setattr__(self, "passages", PassageMap(self.corpus, passage_units))
+
+    @property
+    def granularity(self) -> str:
+        return "passage" if self.passages.enabled else "document"
 
     @property
     def judged_queries(self) -> dict[str, str]:
