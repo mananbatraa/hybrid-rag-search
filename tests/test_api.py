@@ -228,6 +228,9 @@ def test_answer_stream(client: TestClient, service: RagService) -> None:
     done = events[-1][1]
     assert done["answer"] == "A majority [1]. Bad." and done["invalid_citations"] == [7]
     assert done["sources"] == events[0][1]
+    assert events[0][1][0]["ref"] == "raft#elections"
+    assert [c["ref"] for c in done["citations"]] == ["raft#elections"]
+    assert done["cited_sections"][0]["citations"] == [1]
 
 
 def test_answer_stream_with_filter(client: TestClient, service: RagService) -> None:
