@@ -255,3 +255,29 @@ def test_answer_stream_error_event(client: TestClient, service: RagService, exc:
 def test_answer_stream_requires_llm_and_validates(client: TestClient) -> None:
     assert client.post("/answer/stream", json={"question": "x"}).status_code == 503
     assert client.post("/answer/stream", json={"question": ""}).status_code == 422
+
+
+def test_demo_page_is_served(client: TestClient) -> None:
+    r = client.get("/")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+    page = r.text
+    for endpoint in ('"/search"', '"/answer/stream"', '"/stats"'):
+        assert endpoint in page
+    assert "/" not in client.get("/openapi.json").json()["paths"]  # the demo is not an API route
+
+
+def test_list_documents(client: TestClient) -> None:
+    r = client.get("/documents")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["total"] == 2
+    assert [d["id"] for d in body["documents"]] == ["outbox", "raft"]
+    raft = body["documents"][1]
+    assert raft["title"] == "Raft" and raft["chunks"] == 1
+    assert raft["sections"] == ["raft#elections"]
+    assert raft["metadata"]["team"] == "storage"
+    page = client.get("/documents", params={"limit": 1, "offset": 1}).json()
+    assert page["total"] == 2 and [d["id"] for d in page["documents"]] == ["raft"]
+    assert client.get("/documents", params={"limit": 0}).status_code == 422
+    client.delete("/documents/raft")
+    assert client.get("/documents").json()["total"] == 1

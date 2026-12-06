@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hybrid RAG Search</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --panel: #fff; --ink: #1d1d1f; --muted: #6b6b70; --line: #e3e3e0;
+    --accent: #2f5bd3; --accent-soft: #e8eefc; --warn: #a14a00; --warn-soft: #fff3e6; --err: #b3261e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151517; --panel: #1f1f22; --ink: #ececef; --muted: #9a9aa2; --line: #333338;
+      --accent: #8aa8ff; --accent-soft: #26304a; --warn: #ffb870; --warn-soft: #3a2a18; --err: #ff8a80;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
+  header { padding: 18px 24px 8px; max-width: 1100px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0; }
+  #stats { color: var(--muted); font-size: 13px; margin-top: 2px; }
+  main { max-width: 1100px; margin: 0 auto; padding: 8px 24px 40px; }
+  form { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; display: grid; gap: 10px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  input[type=text], input[type=search], select, input[type=number] {
+    font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px;
+  }
+  #query { flex: 1 1 420px; }
+  #filter { flex: 1 1 300px; }
+  label { color: var(--muted); font-size: 13px; display: inline-flex; gap: 6px; align-items: center; }
+  button { font: inherit; border: 0; border-radius: 6px; padding: 8px 16px; cursor: pointer; background: var(--accent); color: #fff; }
+  button.secondary { background: var(--accent-soft); color: var(--accent); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; margin-top: 16px; }
+  @media (min-width: 900px) { .layout.with-answer { grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); } }
+  section.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  section.panel h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 10px; }
+  #status { color: var(--muted); font-size: 13px; min-height: 20px; margin-top: 10px; }
+  #status.error { color: var(--err); }
+  ol.hits { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+  .hit { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; scroll-margin-top: 12px; }
+  .hit.flash { outline: 2px solid var(--accent); }
+  .hit-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .num { font-weight: 600; color: var(--accent); }
+  .title { font-weight: 600; }
+  .section { color: var(--muted); }
+  .ref { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); }
+  .badges { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
+  .badge { font-size: 12px; background: var(--accent-soft); color: var(--accent); border-radius: 999px; padding: 1px 8px; }
+  .text { white-space: pre-wrap; margin: 0; font-size: 14px; }
+  #answer-text { white-space: pre-wrap; }
+  #answer-text a.cite { text-decoration: none; font-weight: 600; color: var(--accent); }
+  #answer-text a.cite.invalid { color: var(--warn); }
+  .note { background: var(--warn-soft); color: var(--warn); border-radius: 6px; padding: 6px 10px; font-size: 13px; margin-top: 10px; }
+  ul.sections { padding-left: 18px; margin: 6px 0 0; }
+  .meta { color: var(--muted); font-size: 12px; margin-top: 10px; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Hybrid RAG Search</h1>
+  <div id="stats">Loading index stats…</div>
+</header>
+<main>
+  <form id="search-form" autocomplete="off">
+    <div class="row">
+      <input id="query" type="search" name="query" placeholder="Ask a question or search the index" required maxlength="2000" aria-label="Query">
+      <button id="search-btn" type="submit">Search</button>
+      <button id="ask-btn" type="button" class="secondary" title="Stream a cited answer">Ask</button>
+    </div>
+    <div class="row">
+      <label>Mode
+        <select id="mode" aria-label="Mode">
+          <option value="hybrid">hybrid</option><option value="bm25">BM25</option><option value="dense">dense</option>
+        </select>
+      </label>
+      <label>Fusion
+        <select id="fusion" aria-label="Fusion"><option value="rrf">RRF</option><option value="weighted">weighted</option></select>
+      </label>
+      <label>k <input id="k" type="number" min="1" max="100" value="5" style="width: 64px" aria-label="k"></label>
+      <label><input id="rerank" type="checkbox"> rerank</label>
+      <input id="filter" type="text" placeholder="filter, e.g. team=platform year>=2024 doc_id=raft" aria-label="Filter">
+    </div>
+  </form>
+  <div id="status" role="status"></div>
+  <div id="layout" class="layout">
+    <section id="answer-panel" class="panel hidden" aria-live="polite">
+      <h2>Answer</h2>
+      <div id="answer-text"></div>
+      <div id="answer-notes"></div>
+      <div id="cited-sections"></div>
+      <div id="answer-meta" class="meta"></div>
+    </section>
+    <section id="results-panel" class="panel hidden">
+      <h2 id="results-title">Results</h2>
+      <ol id="hits" class="hits"></ol>
+    </section>
+  </div>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const RETRIEVER_LABELS = { bm25: "BM25", dense: "dense" };
+let capabilities = { reranker: null, answering: false };
+
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") node.className = v;
+    else node.setAttribute(k, v);
+  }
+  for (const c of children) if (c !== null && c !== undefined) node.append(c);
+  return node;
+}
+
+function setStatus(text, isError = false) {
+  $("status").textContent = text;
+  $("status").classList.toggle("error", isError);
+}
+
+/** Parse "team=platform,data year>=2024 doc_id=raft" into the API's filter object. */
+function parseFilter(text) {
+  const tokens = text.trim().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return null;
+  const out = { metadata: {} };
+  const ops = { ">=": "gte", "<=": "lte", ">": "gt", "<": "lt" };
+  const scalar = (v) => (v === "true" ? true : v === "false" ? false : /^-?\d+$/.test(v) ? Number(v) : v);
+  for (const tok of tokens) {
+    const m = tok.match(/^([^=<>]+)(>=|<=|>|<|=)(.+)$/);
+    if (!m) throw new Error(`cannot parse filter "${tok}" (use key=value or key>=number)`);
+    const [, key, op, value] = m;
+    if (op === "=") {
+      if (key === "doc_id") (out.doc_ids ||= []).push(...value.split(","));
+      else out.metadata[key] = value.includes(",") ? value.split(",").map(scalar) : scalar(value);
+    } else {
+      const n = Number(value);
+      if (Number.isNaN(n)) throw new Error(`range filter "${tok}" needs a number`);
+      const current = out.metadata[key];
+      out.metadata[key] = { ...(current && typeof current === "object" && !Array.isArray(current) ? current : {}), [ops[op]]: n };
+    }
+  }
+  return out;
+}
+
+function options() {
+  const body = { mode: $("mode").value, fusion: $("fusion").value, k: Number($("k").value) || 5 };
+  if (capabilities.reranker) body.rerank = $("rerank").checked;
+  const filter = parseFilter($("filter").value);
+  if (filter) body.filter = filter;
+  return body;
+}
+
+async function apiError(res) {
+  try {
+    const body = await res.json();
+    if (typeof body.detail === "string") return body.detail;
+    if (Array.isArray(body.detail)) return body.detail.map((d) => d.msg).join("; ");
+  } catch (_) { /* not JSON */ }
+  return `HTTP ${res.status}`;
+}
+
+function renderHits(hits, title) {
+  const list = $("hits");
+  list.replaceChildren();
+  $("results-title").textContent = title;
+  $("results-panel").classList.remove("hidden");
+  if (!hits.length) list.append(el("li", { class: "section" }, "No matching chunks."));
+  hits.forEach((h, i) => {
+    const badges = el("div", { class: "badges" });
+    for (const [name, rank] of Object.entries(h.ranks)) badges.append(el("span", { class: "badge" }, `${RETRIEVER_LABELS[name] || name} #${rank}`));
+    badges.append(el("span", { class: "badge" }, `score ${h.score.toFixed(4)}`));
+    if (h.rerank_score !== null) badges.append(el("span", { class: "badge" }, `rerank ${h.rerank_score.toFixed(3)}`));
+    list.append(el("li", { class: "hit", id: `src-${i + 1}`, "data-ref": h.ref },
+      el("div", { class: "hit-head" },
+        el("span", { class: "num" }, `[${i + 1}]`),
+        el("span", { class: "title" }, h.title || h.doc_id),
+        h.section ? el("span", { class: "section" }, `› ${h.section}`) : null,
+        el("span", { class: "ref" }, h.ref)),
+      badges,
+      el("p", { class: "text" }, h.text)));
+  });
+}
+
+/** Answer text with [n] markers turned into links to the numbered source cards.
+ *  Markers outside ``valid`` are flagged while streaming; the final text has them removed by the server. */
+function renderAnswerText(text, valid) {
+  const box = $("answer-text");
+  box.replaceChildren();
+  let last = 0;
+  for (const m of text.matchAll(/\[(\d+)\]/g)) {
+    box.append(text.slice(last, m.index));
+    const n = Number(m[1]);
+    const ok = valid.has(n);
+    const a = el("a", { class: ok ? "cite" : "cite invalid", href: `#src-${n}`, "data-n": String(n) }, m[0]);
+    if (!ok) a.title = "not one of the provided sources";
+    a.addEventListener("click", (ev) => {
+      const card = $(`src-${n}`);
+      if (!card) return;
+      ev.preventDefault();
+      card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      card.classList.add("flash");
+      setTimeout(() => card.classList.remove("flash"), 1200);
+    });
+    box.append(a);
+    last = m.index + m[0].length;
+  }
+  box.append(text.slice(last));
+}
+
+function renderDone(answer) {
+  renderAnswerText(answer.answer, new Set(answer.citations.map((c) => c.number)));
+  const notes = $("answer-notes");
+  notes.replaceChildren();
+  if (!answer.grounded) notes.append(el("div", { class: "note" }, "The model said the sources do not answer this question."));
+  if (answer.invalid_citations.length) {
+    notes.append(el("div", { class: "note" }, `Dropped citations that point at no source: ${answer.invalid_citations.map((n) => `[${n}]`).join(" ")}`));
+  }
+  const cited = $("cited-sections");
+  cited.replaceChildren();
+  if (answer.cited_sections.length) {
+    const ul = el("ul", { class: "sections" });
+    for (const s of answer.cited_sections) {
+      ul.append(el("li", { "data-ref": s.ref },
+        el("strong", {}, s.title || s.doc_id), s.section ? ` › ${s.section} ` : " ",
+        el("span", { class: "ref" }, s.ref), ` ${s.citations.map((n) => `[${n}]`).join("")}`));
+    }
+    cited.append(el("div", { class: "meta" }, "Cited sections"), ul);
+  }
+  $("answer-meta").textContent = `model ${answer.model} · ${answer.citations.length} citation(s)`;
+}
+
+function busy(on) {
+  $("search-btn").disabled = on;
+  $("ask-btn").disabled = on || !capabilities.answering;
+}
+
+async function search() {
+  let body;
+  try { body = { query: $("query").value.trim(), ...options() }; } catch (e) { setStatus(e.message, true); return; }
+  if (!body.query) return;
+  busy(true);
+  setStatus("Searching…");
+  $("answer-panel").classList.add("hidden");
+  $("layout").classList.remove("with-answer");
+  const t0 = performance.now();
+  try {
+    const res = await fetch("/search", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!res.ok) throw new Error(await apiError(res));
+    const data = await res.json();
+    renderHits(data.hits, `Results (${data.mode})`);
+    setStatus(`${data.hits.length} hit(s) in ${Math.round(performance.now() - t0)} ms`);
+  } catch (e) {
+    setStatus(`Search failed: ${e.message}`, true);
+  } finally {
+    busy(false);
+  }
+}
+
+/** Minimal SSE reader over fetch (EventSource cannot POST). Calls onEvent(name, data). */
+async function readSSE(res, onEvent) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let cut;
+    while ((cut = buf.indexOf("\n\n")) >= 0) {
+      const frame = buf.slice(0, cut);
+      buf = buf.slice(cut + 2);
+      let name = "message", data = "";
+      for (const line of frame.split("\n")) {
+        if (line.startsWith("event: ")) name = line.slice(7);
+        else if (line.startsWith("data: ")) data += line.slice(6);
+      }
+      onEvent(name, data ? JSON.parse(data) : null);
+    }
+  }
+}
+
+async function ask() {
+  let body;
+  try { body = { question: $("query").value.trim(), ...options() }; } catch (e) { setStatus(e.message, true); return; }
+  if (!body.question) return;
+  busy(true);
+  setStatus("Retrieving sources…");
+  $("answer-panel").classList.remove("hidden");
+  $("layout").classList.add("with-answer");
+  for (const id of ["answer-text", "answer-notes", "cited-sections", "answer-meta"]) $(id).replaceChildren();
+  const t0 = performance.now();
+  let text = "", finished = false, sourceNumbers = new Set();
+  try {
+    const res = await fetch("/answer/stream", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!res.ok) throw new Error(await apiError(res));
+    await readSSE(res, (name, data) => {
+      if (name === "sources") {
+        renderHits(data, "Sources");
+        sourceNumbers = new Set(data.map((_, i) => i + 1));
+        setStatus("Generating answer…");
+      } else if (name === "delta") {
+        text += data.text;
+        renderAnswerText(text, sourceNumbers);
+      } else if (name === "done") {
+        finished = true;
+        renderDone(data);
+        setStatus(`Answered in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+      } else if (name === "error") {
+        finished = true;
+        $("answer-text").replaceChildren();
+        setStatus(`Answer failed (${data.status}): ${data.detail}`, true);
+      }
+    });
+    if (!finished) setStatus("The answer stream ended early.", true);
+  } catch (e) {
+    setStatus(`Answer failed: ${e.message}`, true);
+  } finally {
+    busy(false);
+  }
+}
+
+async function loadStats() {
+  try {
+    const res = await fetch("/stats");
+    if (!res.ok) throw new Error(await apiError(res));
+    const s = await res.json();
+    capabilities = s;
+    const parts = [`${s.documents} documents`, `${s.chunks} chunks`, `embedder ${s.embedder}`, `chunker ${s.chunker}`,
+      s.reranker ? `reranker ${s.reranker}` : "no reranker", s.answering ? "answers on" : "answers off (no API key)"];
+    $("stats").textContent = parts.join(" · ");
+    $("rerank").disabled = !s.reranker;
+    $("rerank").parentElement.title = s.reranker ? "" : "start the server with RAG_RERANKER=cross-encoder";
+    $("ask-btn").disabled = !s.answering;
+    if (!s.answering) $("ask-btn").title = "set ANTHROPIC_API_KEY on the server to enable answers";
+  } catch (e) {
+    $("stats").textContent = `Could not load stats: ${e.message}`;
+  }
+}
+
+$("search-form").addEventListener("submit", (ev) => { ev.preventDefault(); search(); });
+$("ask-btn").addEventListener("click", ask);
+const initial = new URLSearchParams(location.search).get("q");
+loadStats().then(() => { if (initial) { $("query").value = initial; search(); } });
+</script>
+</body>
+</html>

@@ -54,6 +54,19 @@ def test_empty_document_is_tracked() -> None:
     assert idx.delete(["blank"]) == 1
 
 
+def test_document_summaries(index: Index) -> None:
+    index.ingest([Document("blank", "  "), Document("tagged", "# T\n\nbody", title="T", metadata={"team": "x"})])
+    summaries = {d.id: d for d in index.documents()}
+    assert list(summaries) == ["blank", "bloom", "outbox", "raft", "tagged"]
+    raft = summaries["raft"]
+    assert raft.title == "Raft"
+    assert raft.chunks == len([c for c in index.chunks() if c.doc_id == "raft"])
+    assert raft.sections[0] in ("raft", "raft#elections")
+    assert raft.sections[-1] == "raft#replication" and len(set(raft.sections)) == len(raft.sections)
+    assert summaries["blank"].chunks == 0 and summaries["blank"].sections == ()
+    assert summaries["tagged"].metadata == {"team": "x"}
+
+
 def test_save_and_load_roundtrip(index: Index, tmp_path: Path) -> None:
     index.save(tmp_path)
     manifest = json.loads((tmp_path / "manifest.json").read_text())

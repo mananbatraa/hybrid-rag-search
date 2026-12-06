@@ -29,6 +29,19 @@ class IngestResponse(BaseModel):
     replaced: int
 
 
+class DocumentOut(BaseModel):
+    id: str
+    title: str
+    chunks: int
+    sections: list[str] = Field(description="distinct section refs (`doc_id#anchor`) in document order")
+    metadata: dict[str, Any]
+
+
+class DocumentList(BaseModel):
+    total: int
+    documents: list[DocumentOut]
+
+
 class RangeIn(BaseModel):
     model_config = {"extra": "forbid"}
 

@@ -8,6 +8,7 @@ import threading
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from hybrid_rag.embeddings import Embedder
 from hybrid_rag.ingest.chunking import Chunker
@@ -27,6 +28,17 @@ class IngestResult:
     documents: int
     chunks: int
     replaced: int
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentSummary:
+    """What the index knows about one document (no raw text: chunks hold the spans)."""
+
+    id: str
+    title: str
+    chunks: int
+    sections: tuple[str, ...]
+    metadata: dict[str, Any]
 
 
 class Index:
@@ -81,6 +93,24 @@ class Index:
     def document_ids(self) -> list[str]:
         with self._lock:
             return sorted(self._doc_chunks)
+
+    def documents(self) -> list[DocumentSummary]:
+        """One summary per document, sorted by id: title, chunk count, section refs, metadata."""
+        with self._lock:
+            out = []
+            for doc_id in sorted(self._doc_chunks):
+                chunks = sorted((self._chunks[c] for c in self._doc_chunks[doc_id]), key=lambda c: c.position)
+                first = chunks[0] if chunks else None
+                out.append(
+                    DocumentSummary(
+                        id=doc_id,
+                        title=first.title if first else "",
+                        chunks=len(chunks),
+                        sections=tuple(dict.fromkeys(c.ref for c in chunks)),
+                        metadata=dict(first.metadata) if first else {},
+                    )
+                )
+            return out
 
     # -- writes --------------------------------------------------------------
     def ingest(self, documents: Iterable[Document]) -> IngestResult:

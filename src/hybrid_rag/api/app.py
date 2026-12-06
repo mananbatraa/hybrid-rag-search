@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
+from importlib import resources
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from hybrid_rag.api.schemas import (
     AnswerRequest,
     AnswerResponse,
     CacheStats,
+    DocumentList,
+    DocumentOut,
     HitOut,
     IngestRequest,
     IngestResponse,
@@ -76,6 +80,12 @@ def answer_event_stream(events: Iterator[AnswerEvent]) -> Iterator[str]:
         yield sse("error", {"status": 500, "detail": "internal error"})
 
 
+@functools.cache
+def demo_page() -> str:
+    """The single-file search demo (HTML + CSS + JS, no build step), shipped as package data."""
+    return resources.files("hybrid_rag.api").joinpath("static/index.html").read_text(encoding="utf-8")
+
+
 def create_app(service: RagService | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -97,6 +107,10 @@ def create_app(service: RagService | None = None) -> FastAPI:
         response = await call_next(request)
         response.headers["Server-Timing"] = f"app;dur={(time.perf_counter() - start) * 1000:.1f}"
         return response
+
+    @app.get("/", response_class=HTMLResponse, include_in_schema=False)
+    def demo() -> HTMLResponse:
+        return HTMLResponse(demo_page())
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
@@ -129,6 +143,22 @@ def create_app(service: RagService | None = None) -> FastAPI:
             raise HTTPException(422, str(exc)) from exc
         svc.persist()
         return IngestResponse(documents=result.documents, chunks=result.chunks, replaced=result.replaced)
+
+    @app.get("/documents", response_model=DocumentList)
+    def list_documents(
+        svc: Service,
+        limit: Annotated[int, Query(ge=1, le=1000)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> DocumentList:
+        """Indexed documents sorted by id, with their section refs (usable as citation targets)."""
+        docs = svc.index.documents()
+        return DocumentList(
+            total=len(docs),
+            documents=[
+                DocumentOut(id=d.id, title=d.title, chunks=d.chunks, sections=list(d.sections), metadata=d.metadata)
+                for d in docs[offset : offset + limit]
+            ],
+        )
 
     @app.delete("/documents/{doc_id:path}", status_code=204)
     def delete_document(doc_id: str, svc: Service) -> None:
