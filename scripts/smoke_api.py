@@ -37,18 +37,19 @@ def main(base_url: str) -> None:
         r.raise_for_status()
         print("ingest:", r.json())
 
+        # query -> expected top section (doc_id#heading-anchor)
         checks = {
-            "max.poll.interval.ms exceeded": "kafka-consumer-groups",
-            "two doctors both go off call": "isolation-anomalies",
-            "InstallSnapshot RPC": "raft-snapshots",
+            "max.poll.interval.ms exceeded": "kafka-consumer-groups#rebalancing",
+            "two doctors both go off call": "isolation-anomalies#common-anomalies",
+            "InstallSnapshot RPC": "raft-snapshots#installsnapshot",
         }
         for query, expected in checks.items():
             r = client.post("/search", json={"query": query, "k": 3})
             r.raise_for_status()
             top = r.json()["hits"][0]
-            print(f"search {query!r} -> {top['doc_id']} ranks={top['ranks']}")
-            if top["doc_id"] != expected:
-                raise SystemExit(f"expected {expected} for {query!r}, got {top['doc_id']}")
+            print(f"search {query!r} -> {top['ref']} ranks={top['ranks']}")
+            if top["ref"] != expected:
+                raise SystemExit(f"expected {expected} for {query!r}, got {top['ref']}")
 
         # Metadata filter is applied inside both retrievers (Qdrant payload filter for dense).
         allowed = ["bloom-filters", "b-trees"]
