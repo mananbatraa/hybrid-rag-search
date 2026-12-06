@@ -35,7 +35,7 @@ def test_eval_writes_outputs(tmp_path: Path, capsys: pytest.CaptureFixture[str])
     assert "| Hybrid (RRF) |" in md and "chunking strategies" in md
     data = json.loads(out.with_suffix(".json").read_text())
     assert {r["name"] for r in data["retrieval"]} == {"BM25", "Dense", "Hybrid (weighted)", "Hybrid (RRF)"}
-    assert len(data["chunking"]) == 5
+    assert len(data["chunking"]) == 6
     assert "recall@10" in capsys.readouterr().out
 
 
@@ -86,3 +86,28 @@ def test_eval_compare_and_per_query(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert len(rows) == 12 and set(rows[0]["configs"]) == {"BM25", "Dense", "Hybrid (weighted)", "Hybrid (RRF)"}
     with pytest.raises(SystemExit, match="unknown configuration"):
         main([*args, "--compare", "Nope", "BM25"])
+
+
+def test_eval_passage_level_with_reranker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from hybrid_rag import cli
+    from tests.conftest import ROOT, ReverseReranker
+
+    rerankers: list[ReverseReranker] = []
+
+    def fake_reranker(model_name: str) -> ReverseReranker:
+        assert model_name == "BAAI/bge-reranker-base"
+        rerankers.append(ReverseReranker())
+        return rerankers[-1]
+
+    monkeypatch.setattr(cli, "CrossEncoderReranker", fake_reranker)
+    out = tmp_path / "chapters"
+    args = ["eval", "--dataset", str(ROOT / "data" / "handbook-chapters"), "--max-queries", "4", "--out", str(out)]
+    args += ["--rerank", "--reranker-model", "BAAI/bge-reranker-base", "--rerank-top-n", "7"]
+    assert main(args) == 0
+    md = out.with_suffix(".md").read_text()
+    assert "rerank reverse top 7; passage-level qrels" in md
+    assert "| Hybrid (RRF) + rerank |" in md
+    assert rerankers and all(len(passages) <= 7 for _, passages in rerankers[0].calls)
+    assert "passage-level qrels" in capsys.readouterr().err

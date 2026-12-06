@@ -82,13 +82,22 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     embedder = make_embedder(args.embedder, args.embedding_model)
     reranker: Reranker | None = CrossEncoderReranker(args.reranker_model) if args.rerank else None
     print(
-        f"dataset {dataset.name}: {len(dataset.corpus)} docs, {len(dataset.judged_queries)} judged queries; "
+        f"dataset {dataset.name}: {len(dataset.corpus)} docs, {len(dataset.judged_queries)} judged queries "
+        f"({dataset.granularity}-level qrels); "
         f"embedder {embedder.name}; reranker {reranker.name if reranker else 'none'}",
         file=sys.stderr,
     )
     sections: dict[str, object] = {}
-    md = [f"### {dataset.name} - retrieval ({embedder.name})", ""]
-    results = evaluate_retrieval(dataset, embedder, DEFAULT_CONFIGS, reranker, candidate_k=args.candidate_k)
+    models = embedder.name + (f", rerank {reranker.name} top {args.rerank_top_n}" if reranker else "")
+    md = [f"### {dataset.name} - retrieval ({models}; {dataset.granularity}-level qrels)", ""]
+    results = evaluate_retrieval(
+        dataset,
+        embedder,
+        DEFAULT_CONFIGS,
+        reranker,
+        candidate_k=args.candidate_k,
+        rerank_top_n=args.rerank_top_n,
+    )
     md.append(results_table(results))
     sections["retrieval"] = [{"name": r.config.name, **r.metrics, "p50_ms": r.latency_ms_p50} for r in results]
     by_name = {r.config.name: r for r in results}
@@ -217,6 +226,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--embedding-model", default="BAAI/bge-small-en-v1.5")
     s.add_argument("--rerank", action="store_true", help="add cross-encoder reranking rows")
     s.add_argument("--reranker-model", default="Xenova/ms-marco-MiniLM-L-6-v2")
+    s.add_argument("--rerank-top-n", type=int, default=30, help="fused candidates the cross-encoder rescores")
     s.add_argument("--candidate-k", type=int, default=50)
     s.add_argument("--chunking", action="store_true", help="also compare chunking strategies")
     s.add_argument(

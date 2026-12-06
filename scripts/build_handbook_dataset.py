@@ -6,15 +6,92 @@ hand-written below. Roughly a third of the queries are keyword-style (exact
 identifiers, error codes, config names), a third are paraphrases that share few
 words with the answer, and a third are in between.
 
+It also derives ``data/handbook-chapters``: the same 35 documents merged into 7
+long chapters (each original document becomes a ``##`` section, its own headings
+demoted one level), with the same queries judged at passage level
+(``<chapter>#<section slug>``). Each chapter runs to several thousand characters, so
+chunking strategy and chunk size actually change what is retrieved.
+
 Run: ``uv run python scripts/build_handbook_dataset.py``
 """
 
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent / "data" / "handbook"
+from hybrid_rag.eval.passages import slugify
+
+DATA = Path(__file__).resolve().parent.parent / "data"
+ROOT = DATA / "handbook"
+CHAPTERS_ROOT = DATA / "handbook-chapters"
+
+# (chapter id, title, intro, document ids in order)
+CHAPTERS: list[tuple[str, str, str, list[str]]] = [
+    (
+        "consensus",
+        "Consensus and replication",
+        "How replicas agree on an ordered log, and how they reconcile when they cannot coordinate.",
+        ["raft-leader-election", "raft-log-replication", "raft-snapshots", "paxos-overview", "vector-clocks", "crdts"],
+    ),
+    (
+        "storage",
+        "Storage engines",
+        "How databases lay data out on disk and keep it durable and readable under concurrent writes.",
+        ["write-ahead-logging", "b-trees", "lsm-trees", "bloom-filters", "mvcc-snapshot-isolation"],
+    ),
+    (
+        "transactions",
+        "Transactions across boundaries",
+        "Correctness when a change spans a transaction, a network call or several services.",
+        ["isolation-anomalies", "two-phase-commit", "idempotency-keys", "saga-pattern", "transactional-outbox"],
+    ),
+    (
+        "resilience",
+        "Messaging and resilience",
+        "Consuming streams safely and keeping a system healthy when dependencies slow down or fail.",
+        [
+            "kafka-consumer-groups",
+            "dead-letter-queues",
+            "backpressure",
+            "exponential-backoff-jitter",
+            "circuit-breaker",
+        ],
+    ),
+    (
+        "traffic",
+        "Rate limiting and caching",
+        "Shaping incoming traffic and serving hot data without overloading the origin.",
+        [
+            "token-bucket-rate-limiting",
+            "sliding-window-rate-limiting",
+            "cache-strategies",
+            "cache-stampede",
+            "consistent-hashing",
+        ],
+    ),
+    (
+        "search",
+        "Search and retrieval",
+        "Building blocks of a hybrid retrieval system, from lexical scoring to reranking.",
+        [
+            "bm25-ranking",
+            "hnsw-vector-index",
+            "reciprocal-rank-fusion",
+            "cross-encoder-reranking",
+            "chunking-strategies",
+        ],
+    ),
+    (
+        "operations",
+        "Operations and security",
+        "Observing production systems and protecting the traffic and credentials they depend on.",
+        ["distributed-tracing", "slo-error-budgets", "tls-handshake", "oauth-refresh-tokens"],
+    ),
+]
+
+_HEADING_LINE_RE = re.compile(r"^(#{1,5})(?=[ \t])", re.MULTILINE)
 
 # (query id, text, {doc id: relevance})
 QUERIES: list[tuple[str, str, dict[str, int]]] = [
@@ -153,6 +230,42 @@ QUERIES: list[tuple[str, str, dict[str, int]]] = [
 ]
 
 
+def _title_and_body(text: str) -> tuple[str, str]:
+    first, _, rest = text.partition("\n")
+    return first.lstrip("# ").strip(), rest.strip()
+
+
+def build_chapters() -> None:
+    docs_dir = ROOT / "docs"
+    texts = {p.stem: p.read_text(encoding="utf-8") for p in sorted(docs_dir.glob("*.md"))}
+    placed = [d for _, _, _, ids in CHAPTERS for d in ids]
+    if sorted(placed) != sorted(texts):
+        raise SystemExit(f"chapters must place every document exactly once: {sorted(set(texts) ^ set(placed))}")
+    section_of: dict[str, str] = {}
+    out_docs = CHAPTERS_ROOT / "docs"
+    out_docs.mkdir(parents=True, exist_ok=True)
+    for stale in out_docs.glob("*.md"):
+        stale.unlink()
+    with (CHAPTERS_ROOT / "corpus.jsonl").open("w", encoding="utf-8") as fh:
+        for chapter_id, title, intro, ids in CHAPTERS:
+            parts = [f"# {title}", intro]
+            for doc_id in ids:
+                doc_title, body = _title_and_body(texts[doc_id])
+                section_of[doc_id] = f"{chapter_id}#{slugify(doc_title)}"
+                parts += [f"## {doc_title}", _HEADING_LINE_RE.sub(lambda m: "#" + m.group(1), body)]
+            text = "\n\n".join(parts) + "\n"
+            (out_docs / f"{chapter_id}.md").write_text(text, encoding="utf-8")
+            fh.write(json.dumps({"_id": chapter_id, "title": title, "text": text}, ensure_ascii=False) + "\n")
+    (CHAPTERS_ROOT / "queries.jsonl").write_text((ROOT / "queries.jsonl").read_text(encoding="utf-8"))
+    (CHAPTERS_ROOT / "qrels").mkdir(exist_ok=True)
+    with (CHAPTERS_ROOT / "qrels" / "test.tsv").open("w", encoding="utf-8") as fh:
+        fh.write("query-id\tcorpus-id\tscore\n")
+        for qid, _, rels in QUERIES:
+            for doc, score in rels.items():
+                fh.write(f"{qid}\t{section_of[doc]}\t{score}\n")
+    print(f"{len(CHAPTERS)} chapters, {len(section_of)} judged sections")
+
+
 def main() -> None:
     docs_dir = ROOT / "docs"
     with (ROOT / "corpus.jsonl").open("w", encoding="utf-8") as fh:
@@ -173,6 +286,7 @@ def main() -> None:
                     raise SystemExit(f"{qid}: unknown document {doc}")
                 fh.write(f"{qid}\t{doc}\t{score}\n")
     print(f"{len(doc_ids)} documents, {len(QUERIES)} queries")
+    build_chapters()
 
 
 if __name__ == "__main__":
