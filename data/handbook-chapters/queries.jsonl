@@ -58,3 +58,11 @@
 {"_id": "q58", "text": "head sampling versus tail sampling of traces"}
 {"_id": "q59", "text": "why does a Raft voter reject a candidate with a shorter log"}
 {"_id": "q60", "text": "add structure and headings as context to chunks"}
+{"_id": "q61", "text": "token bucket versus sliding window counter, which one allows bursts"}
+{"_id": "q62", "text": "B-tree or LSM tree for a write-heavy workload"}
+{"_id": "q63", "text": "an SLO burn-rate alert fired, how do I find which service in the request path is slow"}
+{"_id": "q64", "text": "two-phase commit or a saga for an order that spans several services"}
+{"_id": "q65", "text": "retry failed calls with jittered backoff but stop calling once a circuit breaker opens"}
+{"_id": "q66", "text": "vector clocks versus CRDTs for concurrent writes on replicas"}
+{"_id": "q67", "text": "the lexical index and the approximate nearest neighbour index behind hybrid search"}
+{"_id": "q68", "text": "invalidating a hot cache key without a thundering herd of misses"}

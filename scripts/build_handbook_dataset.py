@@ -2,9 +2,11 @@
 
 The corpus is the Markdown files in ``data/handbook/docs``; queries and graded
 relevance judgements (2 = answers the question, 1 = partially relevant) are
-hand-written below. Roughly a third of the queries are keyword-style (exact
+hand-written below. Of the first 60, roughly a third are keyword-style (exact
 identifiers, error codes, config names), a third are paraphrases that share few
-words with the answer, and a third are in between.
+words with the answer, and a third are in between. The last 8 (and q43) are multi-passage
+questions whose complete answer needs two documents (two sections of the chapters
+split); ``complete@k`` scores whether every fully relevant unit made the top k.
 
 It also derives ``data/handbook-chapters``: the same 35 documents merged into 7
 long chapters (each original document becomes a ``##`` section, its own headings
@@ -227,6 +229,43 @@ QUERIES: list[tuple[str, str, dict[str, int]]] = [
     ("q58", "head sampling versus tail sampling of traces", {"distributed-tracing": 2}),
     ("q59", "why does a Raft voter reject a candidate with a shorter log", {"raft-leader-election": 2}),
     ("q60", "add structure and headings as context to chunks", {"chunking-strategies": 2}),
+    # multi-passage: a complete answer needs two sections (scored by complete@k)
+    (
+        "q61",
+        "token bucket versus sliding window counter, which one allows bursts",
+        {"token-bucket-rate-limiting": 2, "sliding-window-rate-limiting": 2},
+    ),
+    ("q62", "B-tree or LSM tree for a write-heavy workload", {"lsm-trees": 2, "b-trees": 2}),
+    (
+        "q63",
+        "an SLO burn-rate alert fired, how do I find which service in the request path is slow",
+        {"slo-error-budgets": 2, "distributed-tracing": 2},
+    ),
+    (
+        "q64",
+        "two-phase commit or a saga for an order that spans several services",
+        {"two-phase-commit": 2, "saga-pattern": 2, "transactional-outbox": 1},
+    ),
+    (
+        "q65",
+        "retry failed calls with jittered backoff but stop calling once a circuit breaker opens",
+        {"exponential-backoff-jitter": 2, "circuit-breaker": 2},
+    ),
+    (
+        "q66",
+        "vector clocks versus CRDTs for concurrent writes on replicas",
+        {"vector-clocks": 2, "crdts": 2},
+    ),
+    (
+        "q67",
+        "the lexical index and the approximate nearest neighbour index behind hybrid search",
+        {"bm25-ranking": 2, "hnsw-vector-index": 2, "reciprocal-rank-fusion": 1},
+    ),
+    (
+        "q68",
+        "invalidating a hot cache key without a thundering herd of misses",
+        {"cache-strategies": 2, "cache-stampede": 2},
+    ),
 ]
 
 

@@ -9,7 +9,7 @@ from hypothesis import strategies as st
 from hybrid_rag.embeddings import HashingEmbedder
 from hybrid_rag.eval.dataset import EvalDataset, load_beir
 from hybrid_rag.eval.passages import PassageMap, markdown_headings, sections, slugify
-from hybrid_rag.eval.retrieval import CHUNKING_CONFIGS, EvalConfig, evaluate_retrieval
+from hybrid_rag.eval.retrieval import CHUNKING_CONFIGS, EvalConfig, evaluate_retrieval, multi_passage_queries
 from hybrid_rag.models import Chunk, Document
 from tests.conftest import ROOT
 
@@ -131,7 +131,8 @@ def test_passage_level_eval_rewards_the_right_section() -> None:
 def test_bundled_chapters_dataset_loads() -> None:
     ds = load_beir(CHAPTERS)
     assert ds.granularity == "passage" and ds.passages.level == 2
-    assert len(ds.corpus) == 7 and len(ds.judged_queries) == 60
+    assert len(ds.corpus) == 7 and len(ds.judged_queries) == 68
+    assert len(multi_passage_queries(ds.qrels)) == 9
     assert all(len(d.text.split()) > 800 for d in ds.corpus)
     handbook = load_beir(ROOT / "data" / "handbook")
     assert sum(len(r) for r in ds.qrels.values()) == sum(len(r) for r in handbook.qrels.values())
