@@ -182,3 +182,24 @@ def test_compare_per_query_wins_losses_ties() -> None:
     assert "x" * 87 + "..." in md
     with pytest.raises(ValueError, match="unknown metric"):
         compare_per_query(base, cand, "recall@99")
+
+
+def test_latency_stats_nearest_rank() -> None:
+    from hybrid_rag.eval.latency import LatencyStats
+
+    stats = LatencyStats.of([float(v) for v in range(1, 101)])
+    assert (stats.p50_ms, stats.p95_ms, stats.mean_ms) == (50.0, 95.0, 50.5)
+    assert LatencyStats.of([7.0]).p95_ms == 7.0
+    assert LatencyStats.of([]) == LatencyStats(0.0, 0.0, 0.0)
+
+
+def test_cache_latency_second_pass_hits_cache() -> None:
+    from hybrid_rag.eval.latency import cache_latency
+
+    reranker = ReverseReranker()
+    report = cache_latency(_small_dataset(), HashingEmbedder(64), reranker, k=2)
+    assert report.queries == 3 and report.misses == 3 and report.hits == 3
+    assert len(reranker.calls) == 3  # the warm pass never reaches the reranker
+    assert report.warm.p50_ms < report.cold.p50_ms and report.speedup_p50 > 1
+    md = report.markdown("Search")
+    assert "| cold (cache miss) |" in md and "3 hits / 3 misses" in md

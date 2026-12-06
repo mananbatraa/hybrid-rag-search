@@ -22,7 +22,7 @@ from hybrid_rag.eval.retrieval import (
 )
 from hybrid_rag.ingest.loaders import load_directory, load_jsonl
 from hybrid_rag.retrieval.filters import parse_cli_filter
-from hybrid_rag.retrieval.hybrid import SearchMode
+from hybrid_rag.retrieval.hybrid import RetrievalConfig, SearchMode
 from hybrid_rag.retrieval.rerank import CrossEncoderReranker, Reranker
 
 
@@ -135,6 +135,18 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         md += ["", f"### {dataset.name} - chunking strategies (Hybrid RRF, {embedder.name})", ""]
         md.append(results_table(chunk_results))
         sections["chunking"] = [{"name": r.config.name, **r.metrics} for r in chunk_results]
+    if args.cache_latency:
+        from hybrid_rag.eval.latency import cache_latency
+
+        cfg = RetrievalConfig(rerank=reranker is not None, candidate_k=args.candidate_k, rerank_top_n=args.rerank_top_n)
+        report = cache_latency(dataset, embedder, reranker, config=cfg)
+        md += ["", f"### {dataset.name} - search cache, cold vs warm ({models})", "", report.markdown("Search")]
+        sections["cache_latency"] = {
+            "queries": report.queries,
+            "cold": vars(report.cold),
+            "warm": vars(report.warm),
+            "speedup_p50": report.speedup_p50,
+        }
     if args.faithfulness:
         md += ["", *_faithfulness(args, dataset, embedder, reranker, sections)]
     text = "\n".join(md) + "\n"
@@ -237,6 +249,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.add_argument("--compare-metric", default="ndcg@10")
     s.add_argument("--per-query", metavar="PATH", help="write per-query metrics for every configuration as JSONL")
+    s.add_argument("--cache-latency", action="store_true", help="measure cold vs warm (cached) search latency")
     s.add_argument("--faithfulness", type=int, default=0, metavar="N", help="judge N answers with Claude")
     s.add_argument("--out", help="write <out>.md and <out>.json")
     s.set_defaults(func=_cmd_eval)

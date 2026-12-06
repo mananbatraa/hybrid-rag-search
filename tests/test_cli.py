@@ -104,10 +104,13 @@ def test_eval_passage_level_with_reranker(
     monkeypatch.setattr(cli, "CrossEncoderReranker", fake_reranker)
     out = tmp_path / "chapters"
     args = ["eval", "--dataset", str(ROOT / "data" / "handbook-chapters"), "--max-queries", "4", "--out", str(out)]
+    args += ["--cache-latency"]
     args += ["--rerank", "--reranker-model", "BAAI/bge-reranker-base", "--rerank-top-n", "7"]
     assert main(args) == 0
     md = out.with_suffix(".md").read_text()
     assert "rerank reverse top 7; passage-level qrels" in md
     assert "| Hybrid (RRF) + rerank |" in md
     assert rerankers and all(len(passages) <= 7 for _, passages in rerankers[0].calls)
+    assert "search cache, cold vs warm" in md and "4 hits / 4 misses" in md
+    assert json.loads(out.with_suffix(".json").read_text())["cache_latency"]["queries"] == 4
     assert "passage-level qrels" in capsys.readouterr().err
