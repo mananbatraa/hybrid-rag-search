@@ -34,7 +34,7 @@ class Settings(BaseSettings):
 
     reranker: Literal["none", "cross-encoder"] = "none"
     reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
-    rerank_top_n: int = Field(default=30, gt=0)
+    rerank_top_n: int = Field(default=10, gt=0)
 
     rrf_k: int = Field(default=60, ge=0)
     candidate_k: int = Field(default=50, gt=0)

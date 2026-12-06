@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from hybrid_rag.config import Settings
 from hybrid_rag.index import Index
 from hybrid_rag.retrieval.hybrid import Fusion, HybridRetriever, RetrievalConfig, SearchMode
 from tests.conftest import ReverseReranker
@@ -63,3 +64,10 @@ def test_hybrid_beats_single_retrievers_on_mixed_queries(index: Index) -> None:
     r = HybridRetriever(index)
     top = [h.chunk.doc_id for h in r.search("AppendEntries probabilistic", 5)]
     assert {"raft", "bloom"} <= set(top[:3])
+
+
+def test_default_rerank_top_n_is_ten(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The chapters benchmark showed MiniLM on the top 10 matches the top 30 at ~3.5x lower latency.
+    monkeypatch.delenv("RAG_RERANK_TOP_N", raising=False)
+    assert RetrievalConfig().rerank_top_n == 10
+    assert Settings(_env_file=None).rerank_top_n == 10

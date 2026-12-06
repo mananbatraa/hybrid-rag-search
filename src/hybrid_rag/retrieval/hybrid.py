@@ -35,7 +35,7 @@ class RetrievalConfig:
     """How many candidates each first-stage retriever contributes."""
     weights: dict[str, float] = field(default_factory=lambda: {"bm25": 1.0, "dense": 1.0})
     rerank: bool = False
-    rerank_top_n: int = 30
+    rerank_top_n: int = 10
     """How many fused candidates the cross-encoder rescores (it is the expensive stage)."""
 
     def with_overrides(self, **kwargs: object) -> RetrievalConfig:

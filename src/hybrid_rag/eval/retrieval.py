@@ -78,7 +78,7 @@ def evaluate_retrieval(
     *,
     ks: Sequence[int] = (1, 3, 5, 10),
     candidate_k: int = 50,
-    rerank_top_n: int = 30,
+    rerank_top_n: int = 10,
 ) -> list[EvalResult]:
     indexes: dict[tuple[str, int, int], Index] = {}
     results: list[EvalResult] = []

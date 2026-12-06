@@ -238,7 +238,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--embedding-model", default="BAAI/bge-small-en-v1.5")
     s.add_argument("--rerank", action="store_true", help="add cross-encoder reranking rows")
     s.add_argument("--reranker-model", default="Xenova/ms-marco-MiniLM-L-6-v2")
-    s.add_argument("--rerank-top-n", type=int, default=30, help="fused candidates the cross-encoder rescores")
+    s.add_argument("--rerank-top-n", type=int, default=10, help="fused candidates the cross-encoder rescores")
     s.add_argument("--candidate-k", type=int, default=50)
     s.add_argument("--chunking", action="store_true", help="also compare chunking strategies")
     s.add_argument(
