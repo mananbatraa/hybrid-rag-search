@@ -212,7 +212,7 @@ Environment variables (or `.env`), all prefixed `RAG_`:
 | `RAG_EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | any fastembed text model |
 | `RAG_VECTOR_STORE` | `memory` | `qdrant` to use `RAG_QDRANT_URL` / `RAG_QDRANT_COLLECTION` |
 | `RAG_RERANKER` | `none` | `cross-encoder` with `RAG_RERANKER_MODEL` (`Xenova/ms-marco-MiniLM-L-6-v2`) |
-| `RAG_RERANK_TOP_N` | `10` | fused candidates rescored by the cross-encoder (top 10 matched top 30 at 3.5x less latency) |
+| `RAG_RERANK_TOP_N` | `10` | fused candidates rescored by the cross-encoder (top 10 matched top 30 quality at about a third of the latency) |
 | `RAG_CANDIDATE_K` / `RAG_RRF_K` | `50` / `60` | first-stage depth per retriever; RRF constant |
 | `RAG_CACHE_SIZE` | `256` | LRU entries of search results (per process); `0` disables |
 | `RAG_ANTHROPIC_MODEL` | `claude-opus-5-5` | model for answers and the faithfulness judge |
@@ -318,65 +318,90 @@ real-model results below are where fusion and reranking earn their keep.
 ### Results: bge-small + MiniLM cross-encoder
 
 <!-- real-model-results -->
-Embeddings `BAAI/bge-small-en-v1.5` (384-d), reranker `Xenova/ms-marco-MiniLM-L-6-v2` on the top 30
-fused candidates, markdown chunker at 160 words. Produced by the `eval` CI job on a 4-vCPU GitHub
-runner (CPU only, ONNX runtime); latency is per query and includes query embedding and reranking.
+Embeddings `BAAI/bge-small-en-v1.5` (384-d), reranker `Xenova/ms-marco-MiniLM-L-6-v2` on the top 10
+fused candidates (the default), markdown chunker at 160 words. Produced by the `eval` CI job (run
+47681279140) on a 4-vCPU GitHub runner (CPU only, ONNX runtime); latency is per query and includes
+query embedding and reranking. Runner speed varies between runs by up to 3x, so compare latencies
+within a table, not across READMEs.
 
 **SciFact** (BEIR; 5,183 abstracts -> 9,373 chunks, 300 queries):
 
 | Configuration | recall@5 | recall@10 | mrr@10 | ndcg@10 | hit@1 | p50 ms |
 |---|---:|---:|---:|---:|---:|---:|
-| BM25 | 0.714 | 0.770 | 0.612 | 0.647 | 0.523 | 1.2 |
+| BM25 | 0.714 | 0.770 | 0.612 | 0.647 | 0.523 | 1.6 |
 | Dense (bge-small) | 0.779 | 0.848 | 0.684 | 0.719 | 0.600 | 29.9 |
-| Hybrid (weighted) | **0.783** | **0.856** | **0.695** | **0.729** | **0.607** | 29.9 |
-| Hybrid (RRF) | 0.782 | 0.847 | 0.680 | 0.713 | 0.597 | 33.8 |
-| Hybrid (RRF) + rerank | 0.775 | 0.849 | 0.678 | 0.714 | 0.590 | 1904.7 |
+| Hybrid (weighted) | **0.783** | **0.856** | **0.695** | **0.729** | **0.607** | 35.9 |
+| Hybrid (RRF) | 0.782 | 0.847 | 0.680 | 0.713 | 0.597 | 41.7 |
+| Hybrid (RRF) + rerank (top 10) | 0.780 | 0.847 | 0.685 | 0.718 | 0.600 | 728 |
 
-**Handbook** (35 docs -> 141 chunks, 60 queries):
+SciFact's 23 claims with two or more relevant abstracts:
+
+| Configuration | recall@5 | recall@10 | complete@5 | complete@10 |
+|---|---:|---:|---:|---:|
+| BM25 | 0.442 | 0.646 | 0.217 | 0.435 |
+| Dense (bge-small) | **0.645** | **0.799** | **0.435** | **0.609** |
+| Hybrid (weighted) | 0.607 | 0.777 | 0.348 | 0.565 |
+| Hybrid (RRF) | 0.594 | 0.738 | 0.348 | 0.522 |
+| Hybrid (RRF) + rerank (top 10) | 0.559 | 0.738 | 0.261 | 0.522 |
+
+**Handbook** (35 docs -> 141 chunks, 68 queries):
 
 | Configuration | recall@5 | recall@10 | mrr@10 | ndcg@10 | hit@1 | p50 ms |
 |---|---:|---:|---:|---:|---:|---:|
-| BM25 | 0.935 | 0.965 | **0.972** | 0.951 | **0.967** | 0.1 |
-| Dense (bge-small) | 0.915 | 0.953 | 0.898 | 0.881 | 0.850 | 5.4 |
-| Hybrid (weighted) | 0.932 | 0.978 | 0.955 | 0.939 | 0.933 | 5.4 |
-| Hybrid (RRF) | 0.924 | **0.992** | 0.963 | 0.943 | 0.950 | 5.6 |
-| Hybrid (RRF) + rerank | **0.953** | 0.983 | 0.971 | **0.956** | 0.950 | 674.5 |
+| BM25 | **0.942** | 0.969 | 0.968 | 0.949 | **0.956** | 0.1 |
+| Dense (bge-small) | 0.913 | 0.951 | 0.902 | 0.882 | 0.853 | 6.3 |
+| Hybrid (weighted) | 0.928 | 0.980 | 0.960 | 0.942 | 0.941 | 6.4 |
+| Hybrid (RRF) | 0.920 | **0.993** | 0.968 | 0.947 | **0.956** | 6.4 |
+| Hybrid (RRF) + rerank (top 10) | 0.935 | **0.993** | **0.974** | **0.959** | **0.956** | 269 |
 
 Chunking strategies on the handbook (Hybrid RRF, bge-small):
 
 | Chunker | recall@5 | recall@10 | mrr@10 | ndcg@10 | hit@1 |
 |---|---:|---:|---:|---:|---:|
-| fixed 160w / 32w overlap | **0.979** | 0.979 | 0.958 | 0.943 | 0.917 |
-| sentence 160w | 0.944 | 0.974 | **0.967** | 0.935 | **0.950** |
-| markdown 160w | 0.924 | **0.992** | 0.963 | 0.943 | **0.950** |
-| markdown 80w | 0.915 | **0.992** | 0.963 | **0.944** | **0.950** |
-| markdown 320w | 0.924 | **0.992** | 0.963 | 0.943 | **0.950** |
+| fixed 160w / 32w overlap | **0.974** | 0.982 | 0.963 | 0.946 | 0.926 |
+| fixed 320w / 64w overlap | 0.958 | 0.989 | **0.978** | **0.958** | **0.956** |
+| sentence 160w | 0.944 | 0.977 | 0.971 | 0.940 | **0.956** |
+| markdown 160w | 0.920 | **0.993** | 0.968 | 0.947 | **0.956** |
+| markdown 80w | 0.918 | **0.993** | 0.968 | 0.947 | **0.956** |
+| markdown 320w | 0.920 | **0.993** | 0.968 | 0.947 | **0.956** |
 
-**Handbook chapters** (7 long docs -> 148 chunks, 60 queries, judged per section):
+**Handbook chapters** (7 long docs -> 148 chunks, 68 queries, judged per section):
 
 | Configuration | recall@5 | recall@10 | mrr@10 | ndcg@10 | hit@1 | p50 ms |
 |---|---:|---:|---:|---:|---:|---:|
-| BM25 | 0.940 | 0.949 | 0.970 | 0.947 | **0.967** | 0.0 |
-| Dense (bge-small) | 0.915 | 0.961 | 0.901 | 0.883 | 0.850 | 4.1 |
-| Hybrid (weighted) | 0.932 | 0.978 | 0.952 | 0.935 | 0.933 | 4.1 |
-| Hybrid (RRF) | 0.915 | **0.992** | 0.955 | 0.936 | 0.933 | 4.2 |
-| Hybrid (RRF) + MiniLM rerank, top 30 | 0.953 | 0.983 | 0.971 | 0.956 | 0.950 | 295 |
-| Hybrid (RRF) + MiniLM rerank, top 10 | 0.940 | **0.992** | 0.970 | 0.957 | 0.950 | 83 |
-| Hybrid (RRF) + bge-reranker-base, top 30 | **0.957** | 0.969 | **0.981** | **0.961** | **0.967** | 2,370 |
+| BM25 | 0.942 | 0.955 | 0.964 | 0.942 | **0.956** | 0.1 |
+| Dense (bge-small) | 0.908 | 0.958 | 0.905 | 0.885 | 0.853 | 6.1 |
+| Hybrid (weighted) | 0.928 | 0.980 | 0.950 | 0.931 | 0.926 | 6.3 |
+| Hybrid (RRF) | 0.913 | **0.993** | 0.945 | 0.929 | 0.912 | 6.3 |
+| Hybrid (RRF) + MiniLM rerank, top 10 (default) | 0.940 | **0.993** | **0.974** | **0.957** | **0.956** | 269 |
+| Hybrid (RRF) + MiniLM rerank, top 30 | 0.946 | 0.985 | **0.974** | **0.957** | **0.956** | 738 |
+| Hybrid (RRF) + bge-reranker-base, top 30 | **0.950** | 0.973 | 0.973 | 0.954 | **0.956** | 5,933 |
+
+The 9 multi-passage queries on the chapters (each needs two sections):
+
+| Configuration | recall@5 | recall@10 | complete@5 | complete@10 |
+|---|---:|---:|---:|---:|
+| BM25 | **0.926** | 0.963 | **0.889** | 0.889 |
+| Dense (bge-small) | 0.833 | 0.907 | 0.778 | 0.778 |
+| Hybrid (weighted) | 0.870 | 0.963 | 0.778 | 0.889 |
+| Hybrid (RRF) | 0.870 | **1.000** | 0.778 | **1.000** |
+| Hybrid (RRF) + MiniLM rerank, top 10 | 0.907 | **1.000** | 0.778 | **1.000** |
+| Hybrid (RRF) + MiniLM rerank, top 30 | 0.870 | **1.000** | 0.778 | **1.000** |
+| Hybrid (RRF) + bge-reranker-base, top 30 | 0.870 | 0.963 | 0.778 | 0.889 |
 
 Chunking strategies on the chapters (Hybrid RRF, bge-small):
 
 | Chunker | recall@5 | recall@10 | mrr@10 | ndcg@10 | hit@1 |
 |---|---:|---:|---:|---:|---:|
-| fixed 160w / 32w overlap | **0.936** | 0.988 | 0.899 | 0.904 | 0.833 |
-| fixed 320w / 64w overlap | 0.796 | 0.821 | 0.785 | 0.766 | 0.733 |
-| sentence 160w | 0.928 | 0.975 | 0.900 | 0.903 | 0.850 |
-| markdown 160w | 0.915 | **0.992** | 0.955 | 0.936 | **0.933** |
-| markdown 80w | 0.924 | **0.992** | **0.956** | **0.939** | **0.933** |
-| markdown 320w | 0.915 | **0.992** | 0.955 | 0.936 | **0.933** |
+| fixed 160w / 32w overlap | **0.944** | 0.989 | 0.911 | 0.911 | 0.853 |
+| fixed 320w / 64w overlap | 0.795 | 0.817 | 0.810 | 0.772 | 0.765 |
+| sentence 160w | 0.929 | 0.978 | 0.912 | 0.909 | 0.868 |
+| markdown 160w | 0.913 | **0.993** | 0.945 | 0.929 | **0.912** |
+| markdown 80w | 0.920 | **0.993** | **0.946** | **0.931** | **0.912** |
+| markdown 320w | 0.913 | **0.993** | 0.945 | 0.929 | **0.912** |
 
-Search cache on the chapters (bge-small + MiniLM top 30, 60 queries): cold p50 309 ms, p95 353 ms;
-warm (cache hit) p50 0.012 ms. A repeated query skips embedding, both retrievers and the
+Search cache on the chapters (bge-small + MiniLM top 10, 68 queries): cold p50 271 ms, p95 315 ms;
+warm (cache hit) p50 0.020 ms. A repeated query skips embedding, both retrievers and the
 cross-encoder entirely.
 
 What the numbers say:
@@ -384,26 +409,33 @@ What the numbers say:
 - **Hybrid beats either retriever alone on SciFact** (nDCG@10 0.729 vs 0.719 dense and 0.647 BM25;
   recall@10 0.856 vs 0.848 and 0.770). The single-retriever baselines line up with published BEIR
   numbers for SciFact (BM25 about 0.665, bge-small about 0.72), which is a check on the harness itself.
-- **Weighted fusion edged out RRF on SciFact**, while RRF won recall@10 on the handbook. The gap is
-  small either way; RRF stays the default because it needs no per-dataset weight tuning.
-- **Reranking is not free and not always a win.** The MS MARCO MiniLM cross-encoder lifts the top of
-  the list on the handbook (nDCG@10 0.943 -> 0.956) but slightly hurts on SciFact, whose
-  claim-verification queries are out of domain for a web-search reranker. It is off by default
-  (`RAG_RERANKER=cross-encoder` to enable).
+- **Weighted fusion edged out RRF on SciFact**, while RRF won recall@10 on both handbook splits. The
+  gap is small either way; RRF stays the default because it needs no per-dataset weight tuning.
+- **Fusion is what gets multi-passage answers complete on the handbook.** On the chapters, Hybrid RRF
+  puts both needed sections in the top 10 for all 9 two-part questions (complete@10 1.000) against
+  0.889 for BM25 and 0.778 for dense: each retriever tends to find a different half. SciFact is the
+  counterexample: on its 23 multi-abstract claims dense alone is best (complete@10 0.609 vs 0.522
+  for RRF), because BM25 contributes mostly noise there and RRF gives that noise equal weight.
 - **Rerank fewer candidates before reaching for a bigger model.** On the chapters, MiniLM on the top
-  10 matches MiniLM on the top 30 (nDCG@10 0.957 vs 0.956, recall@10 0.992 vs 0.983) at 83 ms instead
-  of 295 ms per query. `bge-reranker-base` is the most precise (hit@1 0.967, MRR 0.981) but costs
-  2.4 s per query on CPU, 8x MiniLM, for +0.005 nDCG@10, and it pushes some relevant sections out of
-  the top 10 (recall@10 0.969). Recommended setting: MiniLM with `RAG_RERANK_TOP_N=10`; the larger
-  model only behind a GPU.
+  10 matches MiniLM on the top 30 (nDCG@10 0.957 for both) at 269 ms instead of 738 ms, and keeps
+  recall@10 at 0.993 instead of 0.985. On SciFact, top 10 is also slightly better than the top 30 of
+  the previous run (nDCG@10 0.718 vs 0.714) at 728 ms instead of 1.9 s. `bge-reranker-base` on the
+  top 30 costs 5.9 s per query on CPU, 22x MiniLM top 10, scores lower (0.954), and pushes needed
+  sections out of the top 10 (complete@10 0.889). Hence the default `RAG_RERANK_TOP_N=10`.
+- **Reranking is not always a win.** The MS MARCO MiniLM cross-encoder lifts the top of the list on
+  the handbook (nDCG@10 0.947 -> 0.959) but is flat on SciFact, whose claim-verification queries are
+  out of domain for a web-search reranker. It is off by default (`RAG_RERANKER=cross-encoder`).
 - **Chunking matters once documents are long.** On the chapters, heading-aware chunks hold nDCG@10
-  at 0.936-0.939 for every size because they never cross a section boundary, while a 320-word fixed
-  window drops to 0.766 and sentence packing to 0.903. On the short-document handbook the same
-  chunkers are within 0.02 of each other, which is why the chapters split exists.
+  at 0.929-0.931 for every size because they never cross a section boundary, while a 320-word fixed
+  window drops to 0.772. On the short-document handbook the same 320-word window is actually the best
+  row (0.958): most documents then fit in one chunk, so it never straddles anything. That contrast is
+  why the chapters split exists.
 - **BM25 is hard to beat on hand-written handbook queries**: a third of them are exact identifiers.
-  Hybrid's gains are on paraphrases (q26 "a node that was cut off ..." goes 0.000 -> 0.333 against
-  BM25, q27 "undo the earlier steps ..." 0.356 -> 1.000 against dense); its losses are queries where
-  one retriever was already perfect and the other drags a near miss into the top 3.
+  Against BM25, hybrid's largest gains are a multi-passage query (q68 "invalidating a hot cache key
+  without a thundering herd", nDCG@10 0.693 -> 1.000) and a mixed one (q43 "exact error codes and
+  also synonyms", 0.615 -> 0.825); against dense, paraphrases with a rare keyword (q27 "undo the
+  earlier steps ...", 0.387 -> 1.000). Its losses are queries where one retriever was already perfect
+  and the other drags a near miss into the top 3 (q33 "add or remove a cache server ...", 1.000 -> 0.631).
 <!-- /real-model-results -->
 
 ## Design decisions

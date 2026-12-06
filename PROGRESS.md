@@ -113,3 +113,33 @@ Next steps (three runs left; Dec 6 10:40 PM is the final polish run):
 - Section-aware answer citations (cite `doc#section` with heading path in API responses).
 - A few chapter-specific queries whose answers span two sections (multi-passage recall).
 - Final README polish, architecture diagram check, screenshots of the API docs if useful.
+
+## Run 4 - Dec 6, 10:40 AM (Phoenix)
+
+Done:
+- `rerank_top_n` defaults to 10 (settings, `RetrievalConfig`, CLI, eval). CI's reranker comparison
+  now runs MiniLM and bge-reranker-base explicitly at top 30 against the top-10 default.
+- Section-aware citations: `hybrid_rag/markdown.py` (heading parser, GitHub-style slugs, `-1`/`-2`
+  suffixes for repeated headings) is shared by the Markdown chunker and passage-level eval. Chunks
+  record `anchor` (innermost heading; "" under the document title) and expose `ref`
+  (`doc_id#anchor`) and `section` (heading path below the title). Citations, `/search` hits, SSE
+  sources and `ask` output carry `ref`/`anchor`/`section`; answers add `cited_sections` (citation
+  numbers grouped per section). Old indexes load with empty anchors until re-ingested.
+- 8 multi-passage queries (q61-q68; with q43 that makes 9 queries whose full answer needs two
+  documents / sections). `complete@k` metric (every top-grade unit in the top k) and a
+  multi-passage table in eval reports and JSON (`multi_passage`).
+- Smoke test checks the top hit's `ref` (section) for three queries.
+
+Test status: 220 passed, 3 skipped locally (2 real-model tests, 1 Qdrant server test; all run in
+CI). ruff, ruff format, mypy --strict clean. API smoke test passed locally (in-memory store).
+
+CI (run 47681279140 on b9280f1): lint, test, docker, eval all green. README real-model tables
+refreshed from that eval log (68 queries): chapters MiniLM top 10 nDCG@10 0.957 = top 30 at 269 vs
+738 ms; bge-reranker-base top 30 0.954 at 5.9 s and complete@10 0.889; multi-passage complete@10 on
+chapters: Hybrid RRF 1.000, BM25 0.889, dense 0.778. SciFact (23 multi-abstract claims): dense best
+(complete@10 0.609 vs RRF 0.522). SciFact rerank top 10: nDCG@10 0.718 at 728 ms.
+
+Next steps (two runs left; Dec 6 10:40 PM is the final polish run):
+- Optional: show `cited_sections` in a tiny HTML demo page or the OpenAPI example.
+- Maybe a weighted-fusion default for dense-heavy corpora is worth a note (SciFact multi-passage).
+- Final pass: README read-through, CI badge, check the docker smoke against Qdrant end to end.
