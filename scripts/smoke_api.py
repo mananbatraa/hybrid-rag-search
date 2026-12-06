@@ -66,9 +66,17 @@ def main(base_url: str) -> None:
         if r.status_code not in (200, 503):
             raise SystemExit(f"/answer/stream returned {r.status_code}")
 
+        page = client.get("/")
+        if page.status_code != 200 or "/answer/stream" not in page.text:
+            raise SystemExit(f"demo page missing: {page.status_code}")
+        listed = client.get("/documents", params={"limit": 1000}).json()
+        if "raft-snapshots" not in {d["id"] for d in listed["documents"]}:
+            raise SystemExit("GET /documents does not list an ingested document")
+        print(f"demo page ok, {listed['total']} documents listed")
+
         stats = client.get("/stats").json()
         print("stats:", stats)
-        if stats["vectors"] != stats["chunks"]:
+        if stats["vectors"] != stats["chunks"] or listed["total"] != stats["documents"]:
             raise SystemExit("vector store and chunk store disagree")
         assert client.delete("/documents/raft-snapshots").status_code == 204
         after = client.get("/stats").json()
