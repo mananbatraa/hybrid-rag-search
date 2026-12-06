@@ -5,8 +5,10 @@
 A retrieval-augmented search service built around **retrieval quality and measurement**:
 BM25 and dense embeddings fused with **reciprocal rank fusion**, optional **cross-encoder
 reranking**, **Qdrant** as the vector store, a **FastAPI** search API, grounded answers from
-**Claude** with **verifiable, span-level citations**, and an **evaluation harness** (recall@k,
-MRR, nDCG, LLM-judged faithfulness, per-query error analysis) that produces the tables below.
+**Claude** with **verifiable, section-aware citations** (`doc#heading-anchor` plus the exact
+character span), and an **evaluation harness** (recall@k,
+MRR, nDCG, complete@k for multi-passage questions, LLM-judged faithfulness, per-query error
+analysis) that produces the tables below.
 Query-time **metadata filters** run inside both retrievers, answers can **stream over SSE**, and
 repeated searches hit an index-versioned **LRU cache**.
 
@@ -174,8 +176,15 @@ curl -s localhost:8000/answer -H 'content-type: application/json' \
   "answer": "The client sends a unique Idempotency-Key header; the server stores the key with the response and returns the stored response on a retry instead of executing again [1]. Retries should also use exponential backoff with jitter [2].",
   "grounded": true,
   "citations": [
-    {"number": 1, "doc_id": "idempotency-keys", "start": 263, "end": 755, "snippet": "The client generates a unique key, ..."},
-    {"number": 2, "doc_id": "exponential-backoff-jitter", "start": 118, "end": 412, "snippet": "Each retry waits longer than the last: ..."}
+    {"number": 1, "doc_id": "idempotency-keys", "ref": "idempotency-keys#protocol", "anchor": "protocol",
+     "title": "Idempotency keys", "section": "Protocol", "start": 229, "end": 628, "snippet": "The client generates a unique key, ..."},
+    {"number": 2, "doc_id": "exponential-backoff-jitter", "ref": "exponential-backoff-jitter#why-jitter-matters",
+     "section": "Why jitter matters", "start": 499, "end": 964, "snippet": "If thousands of clients fail at the same moment, ..."}
+  ],
+  "cited_sections": [
+    {"ref": "idempotency-keys#protocol", "title": "Idempotency keys", "section": "Protocol", "citations": [1]},
+    {"ref": "exponential-backoff-jitter#why-jitter-matters", "title": "Exponential backoff with jitter",
+     "section": "Why jitter matters", "citations": [2]}
   ],
   "invalid_citations": [],
   "sources": ["... the retrieved chunks with scores and per-retriever ranks ..."]
@@ -183,8 +192,13 @@ curl -s localhost:8000/answer -H 'content-type: application/json' \
 ```
 
 `start`/`end` are character offsets into the original document, so a UI can highlight the exact
-supporting passage. Each search hit also reports `ranks: {"bm25": 3, "dense": 1}`, which makes it
-easy to see which retriever found it.
+supporting passage. `ref` is `doc_id#anchor`, where the anchor is the GitHub-style slug of the
+innermost Markdown heading above the chunk (repeated headings get `-1`, `-2` suffixes, as GitHub
+renders them), so a citation links straight to the section of a rendered Markdown file; `section`
+is the heading path below the document title. `cited_sections` groups citation numbers by section:
+when the model cites two chunks of one long section, the reader sees one reference. Search hits
+carry the same `ref` and `section`, plus `ranks: {"bm25": 3, "dense": 1}`, which shows which
+retriever found each hit. `hybrid-rag ask` prints `[1] idempotency-keys#protocol (Idempotency keys > Protocol)`.
 
 ## Configuration
 
@@ -198,7 +212,7 @@ Environment variables (or `.env`), all prefixed `RAG_`:
 | `RAG_EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | any fastembed text model |
 | `RAG_VECTOR_STORE` | `memory` | `qdrant` to use `RAG_QDRANT_URL` / `RAG_QDRANT_COLLECTION` |
 | `RAG_RERANKER` | `none` | `cross-encoder` with `RAG_RERANKER_MODEL` (`Xenova/ms-marco-MiniLM-L-6-v2`) |
-| `RAG_RERANK_TOP_N` | `30` | candidates rescored by the cross-encoder |
+| `RAG_RERANK_TOP_N` | `10` | fused candidates rescored by the cross-encoder (top 10 matched top 30 at 3.5x less latency) |
 | `RAG_CANDIDATE_K` / `RAG_RRF_K` | `50` / `60` | first-stage depth per retriever; RRF constant |
 | `RAG_CACHE_SIZE` | `256` | LRU entries of search results (per process); `0` disables |
 | `RAG_ANTHROPIC_MODEL` | `claude-opus-5-5` | model for answers and the faithfulness judge |
@@ -226,21 +240,26 @@ CI runs both for the bge-small benchmarks and puts the tables in the job summary
 
 **Datasets.** Any [BEIR](https://github.com/beir-cellar/beir)-format dataset works.
 `data/handbook` is a hand-labeled set bundled with the repo: 35 engineering-handbook documents
-(Raft, outbox, idempotency, LSM trees, rate limiting, ...) and 60 queries with graded judgements
-(2 = answers the question, 1 = partially relevant). A third of the queries are keyword-style
+(Raft, outbox, idempotency, LSM trees, rate limiting, ...) and 68 queries with graded judgements
+(2 = answers the question, 1 = partially relevant). Of the first 60, a third are keyword-style
 (`SQLSTATE 40001`, `max.poll.interval.ms`), a third are paraphrases that share few words with
-the answer ("two doctors both go off call..."), and a third are mixed. SciFact (BEIR) adds 5,183
+the answer ("two doctors both go off call..."), and a third are mixed. Nine are **multi-passage**
+questions whose full answer needs two documents ("B-tree or LSM tree for a write-heavy workload",
+"retry with jittered backoff but stop once a circuit breaker opens"). SciFact (BEIR) adds 5,183
 scientific abstracts and 300 expert-labeled claims.
 
 `data/handbook-chapters` is the harder split. The same 35 documents are merged into 7 long
 chapters of 840 to 1,250 words ("Storage engines" = WAL, B-trees, LSM trees, Bloom filters, MVCC),
-each original document becoming a `##` section, and the same 60 queries are judged **per
+each original document becoming a `##` section, and the same 68 queries are judged **per
 section** (`storage#b-trees`). Retrieving the right chapter is easy; landing on the right section
 of it is not, which is exactly what chunking decides. Both splits are generated by
 `scripts/build_handbook_dataset.py`, and CI fails if the committed files drift from it.
 
 **Metrics.** Chunks are collapsed to a ranking of judged units (first occurrence wins) and scored with
-recall@k, MRR@10, nDCG@10 (graded gain `2^rel - 1`) and hit@1. Faithfulness is LLM-judged: Claude
+recall@k, MRR@10, nDCG@10 (graded gain `2^rel - 1`) and hit@1. **complete@k** is 1 when every
+unit with the query's top grade is in the top k: recall gives partial credit for one of two needed
+sections, complete@k asks whether the generator would see the whole answer. Reports add a table
+restricted to the multi-passage queries (those with two or more top-grade units). Faithfulness is LLM-judged: Claude
 splits each answer into atomic claims and checks every claim against the sources the answer was
 given; citation precision is the share of cited sources that actually support a claim.
 
@@ -259,10 +278,10 @@ semantic, so "Dense" here measures fuzzy lexical overlap. These numbers come fro
 
 | Configuration | recall@5 | recall@10 | mrr@10 | ndcg@10 | hit@1 |
 |---|---:|---:|---:|---:|---:|
-| BM25 | 0.935 | **0.965** | **0.972** | **0.951** | **0.967** |
-| Dense (hashing) | 0.894 | 0.953 | 0.898 | 0.895 | 0.850 |
-| Hybrid (weighted) | **0.936** | **0.965** | 0.965 | 0.946 | 0.950 |
-| Hybrid (RRF) | 0.928 | 0.957 | 0.947 | 0.929 | 0.917 |
+| BM25 | **0.942** | **0.969** | **0.968** | **0.949** | **0.956** |
+| Dense (hashing) | 0.863 | 0.951 | 0.887 | 0.879 | 0.838 |
+| Hybrid (weighted) | 0.931 | **0.969** | 0.959 | 0.941 | 0.941 |
+| Hybrid (RRF) | 0.924 | 0.962 | 0.942 | 0.926 | 0.912 |
 
 With two lexical retrievers, fusion has nothing to add over BM25, which is the expected result and
 a useful sanity check on the harness.
@@ -271,18 +290,30 @@ On the long-document split the chunker matters (Hybrid RRF, hashing embedder, nD
 
 | Chunker | recall@5 | recall@10 | mrr@10 | ndcg@10 | hit@1 |
 |---|---:|---:|---:|---:|---:|
-| fixed 160w / 32w overlap | 0.894 | **0.963** | 0.892 | 0.894 | 0.850 |
-| fixed 320w / 64w overlap | 0.804 | 0.804 | 0.751 | 0.746 | 0.667 |
-| sentence 160w | 0.874 | 0.929 | 0.869 | 0.863 | 0.817 |
-| markdown 160w | **0.940** | **0.963** | **0.952** | **0.938** | **0.933** |
-| markdown 80w | 0.936 | **0.963** | 0.944 | 0.931 | 0.917 |
-| markdown 320w | **0.940** | **0.963** | **0.952** | **0.938** | **0.933** |
+| fixed 160w / 32w overlap | 0.890 | **0.967** | 0.890 | 0.890 | 0.838 |
+| fixed 320w / 64w overlap | 0.803 | 0.803 | 0.762 | 0.746 | 0.676 |
+| sentence 160w | 0.864 | 0.938 | 0.870 | 0.859 | 0.809 |
+| markdown 160w | **0.928** | **0.967** | **0.946** | **0.932** | **0.926** |
+| markdown 80w | 0.924 | **0.967** | 0.938 | 0.927 | 0.912 |
+| markdown 320w | **0.928** | **0.967** | **0.946** | **0.932** | **0.926** |
 
 Heading-aware chunks never cross a section boundary, so they keep their score at 320 words, while
 a 320-word fixed window straddles two or three sections and drops to 0.746. Sentence packing ignores
 headings and loses the section title as context, which costs it 0.07 nDCG against the markdown
-chunker at the same size. A test pins this ordering so a chunker regression fails CI. The real-model results below are where fusion and
-reranking earn their keep.
+chunker at the same size. A test pins this ordering so a chunker regression fails CI.
+
+The 9 multi-passage queries on the chapters (each needs two sections):
+
+| Configuration | recall@5 | recall@10 | complete@5 | complete@10 |
+|---|---:|---:|---:|---:|
+| BM25 | **0.926** | 0.963 | **0.889** | 0.889 |
+| Dense (hashing) | 0.630 | 0.796 | 0.444 | 0.667 |
+| Hybrid (weighted) | 0.759 | **1.000** | 0.667 | **1.000** |
+| Hybrid (RRF) | 0.815 | **1.000** | 0.778 | **1.000** |
+
+Even with two lexical retrievers, fusion is the only configuration that gets both halves of every
+multi-passage answer into the top 10: each retriever tends to find a different half. The
+real-model results below are where fusion and reranking earn their keep.
 
 ### Results: bge-small + MiniLM cross-encoder
 
@@ -390,10 +421,16 @@ What the numbers say:
   span, and the heading path ("Raft > Voting rules") is prepended for indexing and for the LLM, so
   short chunks keep their context. Hypothesis tests check that every word of a document lands in
   some chunk and every offset slices back to the chunk text, for all three strategies.
+- **Citations point at sections, not just documents.** In a 1,000-word chapter "see storage" is
+  useless; `storage#lsm-trees` is a link. The anchor is computed at chunking time from the same
+  heading parser the passage-level evaluation uses (`hybrid_rag.markdown`), so what the eval scores
+  and what the API cites are the same units. Indexes saved before anchors existed load with empty
+  anchors (citations fall back to the document) until re-ingested.
 - **Citations are validated, not trusted.** The model cites numbered sources; numbers that do not
   correspond to a provided source are removed from the answer and reported in `invalid_citations`.
   An explicit "not found" sentence marks the answer ungrounded instead of letting the model guess.
-- **Retrieve-then-rerank.** The cross-encoder rescores only the top 30 fused candidates; everything
+- **Retrieve-then-rerank.** The cross-encoder rescores only the top 10 fused candidates (the
+  chapters benchmark showed top 10 matching top 30 at a third of the latency); everything
   below keeps its fused order. First-stage recall at depth 50 is the ceiling the reranker works under,
   which is why hybrid retrieval comes first.
 - **Exact search in memory, HNSW in Qdrant.** Below roughly a million vectors a numpy matrix product
@@ -416,14 +453,14 @@ What the numbers say:
 - **The cache is keyed by index generation.** Every ingest or delete bumps a counter that is part of
   the cache key, so writes never serve stale results and there is no invalidation bookkeeping; old
   entries age out of the LRU. It matters most with reranking, where one query costs a cross-encoder
-  pass over 30 candidates.
+  pass over 10 candidates.
 - **Everything behind protocols** (`Embedder`, `VectorStore`, `Reranker`, `LLM`), so the full test
   suite runs offline in about three seconds with fakes, while CI also exercises the real models.
 
 ## Testing
 
 ```bash
-uv run pytest -q                       # 203 tests, offline
+uv run pytest -q                       # 220 tests, offline (3 more need Qdrant or model downloads)
 uv run ruff check src tests scripts && uv run ruff format --check src tests scripts
 uv run mypy                            # strict
 RAG_TEST_QDRANT_URL=http://localhost:6333 uv run pytest tests/test_vector_stores.py
@@ -432,7 +469,8 @@ RAG_TEST_MODELS=1 uv run pytest tests/test_models.py   # downloads bge-small + M
 
 CI runs lint and strict type checking, the test suite against a Qdrant service container, the
 real-model tests and benchmarks (handbook and SciFact), and a Docker Compose smoke test that ingests
-the handbook through the API, checks search results and a metadata-filtered search against Qdrant,
+the handbook through the API, checks the top section (`doc#anchor`) for three queries and a
+metadata-filtered search against Qdrant,
 deletes a document and verifies the index
 survives an API restart.
 
@@ -447,6 +485,7 @@ src/hybrid_rag/
   eval/          metrics.py, dataset.py (BEIR), passages.py (section-level qrels),
                  retrieval.py (+ per-query comparison), latency.py (cache), faithfulness.py
   api/           app.py, schemas.py
+  markdown.py    heading parser + GitHub-style anchors (chunking and passage eval)
   embeddings.py  index.py  service.py  config.py  cli.py
 data/handbook/   labeled evaluation set (docs/, corpus.jsonl, queries.jsonl, qrels/)
 data/handbook-chapters/   same docs as 7 long chapters, judged per section
