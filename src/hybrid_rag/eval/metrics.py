@@ -35,6 +35,25 @@ def mrr_at_k(ranked: Sequence[str], relevant: Mapping[str, int], k: int) -> floa
     return 0.0
 
 
+def complete_at_k(ranked: Sequence[str], relevant: Mapping[str, int], k: int) -> float:
+    """1.0 when every unit with the query's highest grade is in the top ``k``, else 0.0.
+
+    For a question whose full answer needs several passages, recall@k gives partial
+    credit; complete@k asks whether the generator would actually see all of them.
+    """
+    top = max(relevant.values(), default=0)
+    if top <= 0:
+        return 0.0
+    needed = {d for d, g in relevant.items() if g == top}
+    return 1.0 if needed <= set(ranked[:k]) else 0.0
+
+
+def multi_passage(relevant: Mapping[str, int]) -> bool:
+    """True when a complete answer needs more than one unit (several units share the top grade)."""
+    top = max(relevant.values(), default=0)
+    return top > 0 and sum(1 for g in relevant.values() if g == top) > 1
+
+
 def dcg(gains: Sequence[float]) -> float:
     return float(sum((math.pow(2.0, g) - 1.0) / math.log2(i + 2) for i, g in enumerate(gains)))
 

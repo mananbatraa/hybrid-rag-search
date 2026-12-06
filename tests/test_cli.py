@@ -114,3 +114,23 @@ def test_eval_passage_level_with_reranker(
     assert "search cache, cold vs warm" in md and "4 hits / 4 misses" in md
     assert json.loads(out.with_suffix(".json").read_text())["cache_latency"]["queries"] == 4
     assert "passage-level qrels" in capsys.readouterr().err
+
+
+def test_eval_reports_multi_passage_queries(tmp_path: Path) -> None:
+    out = tmp_path / "full"
+    assert main(["eval", "--dataset", str(HANDBOOK), "--out", str(out)]) == 0
+    md = out.with_suffix(".md").read_text()
+    assert "multi-passage queries (9 needing 2+ passages)" in md
+    section = md.split("multi-passage queries")[1]
+    assert "| complete@10 |" in section and "p50 ms" not in section.split("###")[0]
+    data = json.loads(out.with_suffix(".json").read_text())["multi_passage"]
+    assert data["queries"] == ["q43"] + [f"q{n}" for n in range(61, 69)]
+    assert {r["name"] for r in data["results"]} == {"BM25", "Dense", "Hybrid (weighted)", "Hybrid (RRF)"}
+    assert all(0.0 <= r["complete@10"] <= 1.0 for r in data["results"])
+
+
+def test_eval_without_multi_passage_queries_has_no_section(tmp_path: Path) -> None:
+    out = tmp_path / "first10"
+    assert main(["eval", "--dataset", str(HANDBOOK), "--max-queries", "10", "--out", str(out)]) == 0
+    assert "multi-passage" not in out.with_suffix(".md").read_text()
+    assert "multi_passage" not in json.loads(out.with_suffix(".json").read_text())

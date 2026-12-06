@@ -9,9 +9,11 @@ from hybrid_rag.embeddings import HashingEmbedder
 from hybrid_rag.eval.dataset import EvalDataset, load_beir
 from hybrid_rag.eval.faithfulness import evaluate_faithfulness
 from hybrid_rag.eval.metrics import (
+    complete_at_k,
     dedupe,
     hit_rate_at_k,
     mrr_at_k,
+    multi_passage,
     ndcg_at_k,
     precision_at_k,
     recall_at_k,
@@ -22,7 +24,9 @@ from hybrid_rag.eval.retrieval import (
     compare_per_query,
     comparison_markdown,
     evaluate_retrieval,
+    multi_passage_queries,
     results_table,
+    subset_results,
 )
 from hybrid_rag.generation.answer import NOT_FOUND, AnswerGenerator
 from hybrid_rag.generation.llm import LLMError, LLMResponse
@@ -203,3 +207,36 @@ def test_cache_latency_second_pass_hits_cache() -> None:
     assert report.warm.p50_ms < report.cold.p50_ms and report.speedup_p50 > 1
     md = report.markdown("Search")
     assert "| cold (cache miss) |" in md and "3 hits / 3 misses" in md
+
+
+def test_complete_at_k_needs_every_top_grade_unit() -> None:
+    rel = {"a": 2, "b": 2, "c": 1}
+    assert complete_at_k(["a", "x", "b"], rel, 3) == 1.0  # the grade-1 unit is not required
+    assert complete_at_k(["a", "x", "b"], rel, 2) == 0.0
+    assert complete_at_k(["c", "a"], rel, 10) == 0.0
+    # Single-answer queries: complete@k is hit@k on the best unit.
+    assert complete_at_k(["x", "a"], {"a": 2, "c": 1}, 2) == 1.0
+    assert complete_at_k(["c"], {"a": 2, "c": 1}, 5) == 0.0
+    assert complete_at_k(["a"], {}, 5) == 0.0
+
+
+def test_multi_passage_detection() -> None:
+    assert multi_passage({"a": 2, "b": 2})
+    assert multi_passage({"a": 1, "b": 1})
+    assert not multi_passage({"a": 2, "b": 1, "c": 1})
+    assert not multi_passage({})
+    qrels = {"q1": {"a": 2}, "q2": {"a": 2, "b": 2}, "q3": {"a": 2, "b": 1}}
+    assert multi_passage_queries(qrels) == ["q2"]
+
+
+def test_subset_results_average_only_the_chosen_queries() -> None:
+    cfg = EvalConfig("x")
+    per_query = {"q1": {"recall@10": 1.0, "complete@10": 1.0}, "q2": {"recall@10": 0.5, "complete@10": 0.0}}
+    full = EvalResult(cfg, {"recall@10": 0.75, "complete@10": 0.5}, 1.0, 2.0, per_query)
+    [sub] = subset_results([full], ["q2", "missing"])
+    assert sub.metrics == {"recall@10": 0.5, "complete@10": 0.0}
+    assert list(sub.per_query) == ["q2"] and sub.latency_ms_p50 == 1.0
+    assert subset_results([full], ["missing"]) == []
+    table = results_table([sub], ["complete@10"], latency=False)
+    assert table.splitlines()[0] == "| Configuration | complete@10 |"
+    assert table.splitlines()[2] == "| x | **0.000** |"

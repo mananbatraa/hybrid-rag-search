@@ -15,7 +15,15 @@ from dataclasses import dataclass, field
 
 from hybrid_rag.embeddings import Embedder
 from hybrid_rag.eval.dataset import EvalDataset
-from hybrid_rag.eval.metrics import dedupe, hit_rate_at_k, mrr_at_k, ndcg_at_k, recall_at_k
+from hybrid_rag.eval.metrics import (
+    complete_at_k,
+    dedupe,
+    hit_rate_at_k,
+    mrr_at_k,
+    multi_passage,
+    ndcg_at_k,
+    recall_at_k,
+)
 from hybrid_rag.index import Index
 from hybrid_rag.ingest.chunking import make_chunker
 from hybrid_rag.retrieval.hybrid import Fusion, HybridRetriever, RetrievalConfig, SearchMode
@@ -120,6 +128,7 @@ def evaluate_retrieval(
             for k in ks:
                 m[f"recall@{k}"] = recall_at_k(ranked, rel, k)
                 m[f"ndcg@{k}"] = ndcg_at_k(ranked, rel, k)
+                m[f"complete@{k}"] = complete_at_k(ranked, rel, k)
             m[f"mrr@{max_k}"] = mrr_at_k(ranked, rel, max_k)
             m["hit@1"] = hit_rate_at_k(ranked, rel, 1)
             per_query[qid] = m
@@ -130,24 +139,45 @@ def evaluate_retrieval(
     return results
 
 
-def results_table(results: Sequence[EvalResult], columns: Sequence[str] | None = None) -> str:
+def results_table(results: Sequence[EvalResult], columns: Sequence[str] | None = None, *, latency: bool = True) -> str:
     """Render results as a GitHub-flavoured Markdown table, best value per column in bold."""
     if not results:
         return "_no results_"
     cols = list(columns or ["recall@5", "recall@10", "mrr@10", "ndcg@10", "hit@1"])
     best = {c: max(r.metrics.get(c, 0.0) for r in results) for c in cols}
-    header = "| Configuration | " + " | ".join(cols) + " | p50 ms | p95 ms |"
-    sep = "|---|" + "---:|" * (len(cols) + 2)
+    extra = 2 if latency else 0
+    header = "| Configuration | " + " | ".join(cols) + (" | p50 ms | p95 ms |" if latency else " |")
+    sep = "|---|" + "---:|" * (len(cols) + extra)
     rows = []
     for r in results:
         cells = []
         for c in cols:
             v = r.metrics.get(c, 0.0)
             cells.append(f"**{v:.3f}**" if abs(v - best[c]) < 1e-12 else f"{v:.3f}")
-        rows.append(
-            f"| {r.config.name} | " + " | ".join(cells) + f" | {r.latency_ms_p50:.1f} | {r.latency_ms_p95:.1f} |"
-        )
+        tail = f" | {r.latency_ms_p50:.1f} | {r.latency_ms_p95:.1f} |" if latency else " |"
+        rows.append(f"| {r.config.name} | " + " | ".join(cells) + tail)
     return "\n".join([header, sep, *rows])
+
+
+MULTI_PASSAGE_COLUMNS: tuple[str, ...] = ("recall@5", "recall@10", "complete@5", "complete@10")
+
+
+def multi_passage_queries(qrels: dict[str, dict[str, int]]) -> list[str]:
+    """Queries whose complete answer needs several units (see :func:`metrics.multi_passage`)."""
+    return sorted(q for q, rel in qrels.items() if multi_passage(rel))
+
+
+def subset_results(results: Sequence[EvalResult], query_ids: Sequence[str]) -> list[EvalResult]:
+    """The same results with metrics averaged over ``query_ids`` only (latencies kept)."""
+    out = []
+    for r in results:
+        rows = [r.per_query[q] for q in query_ids if q in r.per_query]
+        if not rows:
+            continue
+        means = {name: statistics.fmean(row[name] for row in rows) for name in rows[0]}
+        per_query = {q: r.per_query[q] for q in query_ids if q in r.per_query}
+        out.append(EvalResult(r.config, means, r.latency_ms_p50, r.latency_ms_p95, per_query))
+    return out
 
 
 @dataclass(frozen=True)

@@ -15,10 +15,13 @@ from hybrid_rag.eval.dataset import load_beir
 from hybrid_rag.eval.retrieval import (
     CHUNKING_CONFIGS,
     DEFAULT_CONFIGS,
+    MULTI_PASSAGE_COLUMNS,
     compare_per_query,
     comparison_markdown,
     evaluate_retrieval,
+    multi_passage_queries,
     results_table,
+    subset_results,
 )
 from hybrid_rag.ingest.loaders import load_directory, load_jsonl
 from hybrid_rag.retrieval.filters import parse_cli_filter
@@ -101,6 +104,16 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     )
     md.append(results_table(results))
     sections["retrieval"] = [{"name": r.config.name, **r.metrics, "p50_ms": r.latency_ms_p50} for r in results]
+    multi = multi_passage_queries(dataset.qrels)
+    multi = [q for q in multi if q in dataset.judged_queries]
+    if multi:
+        subset = subset_results(results, multi)
+        md += ["", f"### {dataset.name} - multi-passage queries ({len(multi)} needing 2+ passages)", ""]
+        md.append(results_table(subset, MULTI_PASSAGE_COLUMNS, latency=False))
+        sections["multi_passage"] = {
+            "queries": multi,
+            "results": [{"name": r.config.name, **{c: r.metrics[c] for c in MULTI_PASSAGE_COLUMNS}} for r in subset],
+        }
     by_name = {r.config.name: r for r in results}
     if args.compare:
         candidate, baselines = args.compare[0], args.compare[1:]
