@@ -144,7 +144,7 @@ Interactive docs at `/docs`. Every response carries a `Server-Timing` header.
 | `POST` | `/search` | Ranked chunks; `mode` = `hybrid` / `bm25` / `dense`, `fusion` = `rrf` / `weighted`, `rerank` |
 | `POST` | `/answer` | Claude answer with citations (503 without credentials, 422 on refusal) |
 | `POST` | `/answer/stream` | The same answer as Server-Sent Events: `sources`, `delta`..., then `done` or `error` |
-| `GET` | `/stats` | Document, chunk, vector and vocabulary counts, active models, cache hit/miss counts |
+| `GET` | `/stats` | Document, chunk, vector and vocabulary counts, active models, cache hit/miss counts, retrieval defaults (fusion, weights, depths) |
 
 `/search`, `/answer` and `/answer/stream` accept an optional `filter`:
 
@@ -238,6 +238,8 @@ Environment variables (or `.env`), all prefixed `RAG_`:
 | `RAG_VECTOR_STORE` | `memory` | `qdrant` to use `RAG_QDRANT_URL` / `RAG_QDRANT_COLLECTION` |
 | `RAG_RERANKER` | `none` | `cross-encoder` with `RAG_RERANKER_MODEL` (`Xenova/ms-marco-MiniLM-L-6-v2`) |
 | `RAG_RERANK_TOP_N` | `10` | fused candidates rescored by the cross-encoder (top 10 matched top 30 quality at about a third of the latency) |
+| `RAG_FUSION` | `rrf` | default fusion when a request does not set `fusion`: `rrf` or `weighted` |
+| `RAG_BM25_WEIGHT` / `RAG_DENSE_WEIGHT` | `1.0` / `1.0` | per-retriever fusion weights (both fusions); `0` turns a retriever off in the fused list |
 | `RAG_CANDIDATE_K` / `RAG_RRF_K` | `50` / `60` | first-stage depth per retriever; RRF constant |
 | `RAG_CACHE_SIZE` | `256` | LRU entries of search results (per process); `0` disables |
 | `RAG_ANTHROPIC_MODEL` | `claude-opus-5-5` | model for answers and the faithfulness judge |
@@ -440,7 +442,9 @@ What the numbers say:
   puts both needed sections in the top 10 for all 9 two-part questions (complete@10 1.000) against
   0.889 for BM25 and 0.778 for dense: each retriever tends to find a different half. SciFact is the
   counterexample: on its 23 multi-abstract claims dense alone is best (complete@10 0.609 vs 0.522
-  for RRF), because BM25 contributes mostly noise there and RRF gives that noise equal weight.
+  for RRF), because BM25 contributes mostly noise there and RRF gives that noise equal weight. Weighted fusion
+  already closes part of that gap (0.565). For a corpus like that, `RAG_FUSION=weighted` or a tilt such
+  as `RAG_DENSE_WEIGHT=2` (not benchmarked here) changes the server default without touching clients.
 - **Rerank fewer candidates before reaching for a bigger model.** On the chapters, MiniLM on the top
   10 matches MiniLM on the top 30 (nDCG@10 0.957 for both) at 269 ms instead of 738 ms, and keeps
   recall@10 at 0.993 instead of 0.985. On SciFact, top 10 is also slightly better than the top 30 of
@@ -517,8 +521,8 @@ What the numbers say:
 ## Testing
 
 ```bash
-uv run pytest -q                       # 232 tests, offline (3 more need Qdrant or model downloads)
-uv run playwright install chromium     # once, for the demo page's browser tests (part of the 232)
+uv run pytest -q                       # 235 tests, offline (3 more need Qdrant or model downloads)
+uv run playwright install chromium     # once, for the demo page's browser tests (part of the 235)
 uv run ruff check src tests scripts && uv run ruff format --check src tests scripts
 uv run mypy                            # strict
 RAG_TEST_QDRANT_URL=http://localhost:6333 uv run pytest tests/test_vector_stores.py

@@ -166,3 +166,25 @@ CI). ruff, ruff format, mypy --strict clean. API smoke test passed locally (in-m
 
 Next steps (one run left, Dec 6 10:40 PM, final polish):
 - Confirm CI green incl. browser tests; README read-through; final ALL TESTS PASSING line.
+
+## Run 6 - Dec 6, 10:40 PM (Phoenix), final polish
+
+Done:
+- Confirmed CI run 47718228026 (run 5's push) green in all jobs, including the browser tests and the
+  real-model eval.
+- Server-side fusion defaults: `RAG_FUSION` (`rrf` / `weighted`) and `RAG_BM25_WEIGHT` /
+  `RAG_DENSE_WEIGHT` feed the default `RetrievalConfig` (both fusions use the weights; `0` drops a
+  retriever from the fused list; both `0` is rejected at startup). Motivated by the SciFact
+  multi-passage result, where dense alone beats equal-weight RRF. Requests can still override
+  `fusion` per call.
+- `GET /stats` reports the retrieval defaults (mode, fusion, weights, rrf_k, candidate_k, rerank,
+  rerank_top_n), so a deployment's effective config is visible.
+- README: config table rows, SciFact note on tilting fusion, endpoint table, test counts.
+
+Test status: 235 passed, 3 skipped locally (2 real-model tests, 1 Qdrant server test; all run in
+CI). ruff, ruff format, mypy --strict clean.
+
+Slot finished (Dec 5-6). Ideas if the project is revisited:
+- Benchmark dense-tilted weights (e.g. dense 2x) on SciFact and the chapters in the eval job.
+- Query-dependent fusion (route identifier-like queries to BM25-heavy weights).
+- Set an `ANTHROPIC_API_KEY` repo secret so CI runs the LLM-judged faithfulness step.
