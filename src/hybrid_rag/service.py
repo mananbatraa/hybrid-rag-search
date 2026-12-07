@@ -15,7 +15,7 @@ from hybrid_rag.index import Index
 from hybrid_rag.ingest.chunking import make_chunker
 from hybrid_rag.models import SearchHit
 from hybrid_rag.retrieval.filters import MetadataFilter
-from hybrid_rag.retrieval.hybrid import HybridRetriever, RetrievalConfig, SearchCache
+from hybrid_rag.retrieval.hybrid import Fusion, HybridRetriever, RetrievalConfig, SearchCache
 from hybrid_rag.retrieval.rerank import CrossEncoderReranker, Reranker
 from hybrid_rag.store.base import VectorStore
 from hybrid_rag.store.memory import InMemoryVectorStore
@@ -90,6 +90,8 @@ def build_service(settings: Settings | None = None, *, with_llm: bool | None = N
     if settings.reranker == "cross-encoder":
         reranker = CrossEncoderReranker(settings.reranker_model)
     config = RetrievalConfig(
+        fusion=Fusion(settings.fusion),
+        weights={"bm25": settings.bm25_weight, "dense": settings.dense_weight},
         rrf_k=settings.rrf_k,
         candidate_k=settings.candidate_k,
         rerank=reranker is not None,

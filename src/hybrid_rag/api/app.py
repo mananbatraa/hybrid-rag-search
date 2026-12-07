@@ -24,6 +24,7 @@ from hybrid_rag.api.schemas import (
     HitOut,
     IngestRequest,
     IngestResponse,
+    RetrievalDefaults,
     RetrievalOptions,
     SearchRequest,
     SearchResponse,
@@ -119,6 +120,7 @@ def create_app(service: RagService | None = None) -> FastAPI:
     @app.get("/stats", response_model=StatsResponse)
     def stats(svc: Service) -> StatsResponse:
         reranker = svc.retriever.reranker
+        cfg = svc.retriever.config
         return StatsResponse(
             documents=svc.index.document_count,
             chunks=svc.index.chunk_count,
@@ -131,6 +133,15 @@ def create_app(service: RagService | None = None) -> FastAPI:
             cache=CacheStats(size=len(cache), maxsize=cache.maxsize, hits=cache.hits, misses=cache.misses)
             if (cache := svc.retriever.cache) is not None
             else None,
+            retrieval=RetrievalDefaults(
+                mode=cfg.mode,
+                fusion=cfg.fusion,
+                weights=dict(cfg.weights),
+                rrf_k=cfg.rrf_k,
+                candidate_k=cfg.candidate_k,
+                rerank=cfg.rerank,
+                rerank_top_n=cfg.rerank_top_n,
+            ),
         )
 
     @app.post("/documents", response_model=IngestResponse)

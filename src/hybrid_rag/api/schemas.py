@@ -215,6 +215,18 @@ class CacheStats(BaseModel):
     misses: int
 
 
+class RetrievalDefaults(BaseModel):
+    """Server-side retrieval defaults that a request does not override."""
+
+    mode: SearchMode
+    fusion: Fusion
+    weights: dict[str, float]
+    rrf_k: int
+    candidate_k: int
+    rerank: bool
+    rerank_top_n: int
+
+
 class StatsResponse(BaseModel):
     documents: int
     chunks: int
@@ -225,3 +237,4 @@ class StatsResponse(BaseModel):
     reranker: str | None
     answering: bool
     cache: CacheStats | None
+    retrieval: RetrievalDefaults

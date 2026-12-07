@@ -48,6 +48,46 @@ def test_health_and_stats(client: TestClient) -> None:
     assert stats["documents"] == 2 and stats["chunks"] == stats["vectors"] == 2
     assert stats["embedder"] == "hashing-512" and stats["chunker"] == "markdown"
     assert stats["reranker"] is None and stats["answering"] is False
+    assert stats["retrieval"] == {
+        "mode": "hybrid",
+        "fusion": "rrf",
+        "weights": {"bm25": 1.0, "dense": 1.0},
+        "rrf_k": 60,
+        "candidate_k": 50,
+        "rerank": False,
+        "rerank_top_n": 10,
+    }
+
+
+def test_fusion_defaults_come_from_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RAG_FUSION", "weighted")
+    monkeypatch.setenv("RAG_BM25_WEIGHT", "0.5")
+    monkeypatch.setenv("RAG_DENSE_WEIGHT", "2")
+    svc = build_service(Settings(_env_file=None, index_dir=tmp_path, persist=False), with_llm=False)
+    c = TestClient(create_app(svc))
+    assert c.post("/documents", json={"documents": DOCS}).status_code == 200
+    retrieval = c.get("/stats").json()["retrieval"]
+    assert retrieval["fusion"] == "weighted" and retrieval["weights"] == {"bm25": 0.5, "dense": 2.0}
+    # A request can still pick the other fusion; the configured weights apply to it too.
+    r = c.post("/search", json={"query": "leader majority", "fusion": "rrf"})
+    assert r.status_code == 200 and r.json()["hits"][0]["doc_id"] == "raft"
+
+
+def test_zero_weight_turns_a_retriever_off_in_fusion(tmp_path: Path) -> None:
+    # With BM25 weighted 0, each fused RRF score is exactly the dense contribution
+    # 1 / (rrf_k + dense rank), in dense order; with weight 1 BM25 would add to it.
+    settings = Settings(_env_file=None, index_dir=tmp_path, persist=False, bm25_weight=0, cache_size=0)
+    c = TestClient(create_app(build_service(settings, with_llm=False)))
+    c.post("/documents", json={"documents": DOCS})
+    fused = c.post("/search", json={"query": "relay broker"}).json()["hits"]
+    dense = c.post("/search", json={"query": "relay broker", "mode": "dense"}).json()["hits"]
+    assert [h["chunk_id"] for h in fused] == [h["chunk_id"] for h in dense]
+    assert [h["score"] for h in fused] == pytest.approx([1 / (60 + rank) for rank in range(1, len(dense) + 1)])
+
+
+def test_both_weights_zero_is_rejected() -> None:
+    with pytest.raises(ValueError, match="cannot both be 0"):
+        Settings(_env_file=None, bm25_weight=0, dense_weight=0)
 
 
 def test_ingest_persists_and_replaces(client: TestClient, service: RagService) -> None:

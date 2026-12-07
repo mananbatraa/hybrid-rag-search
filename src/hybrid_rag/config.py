@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from hybrid_rag.generation.llm import DEFAULT_MODEL
@@ -36,6 +36,13 @@ class Settings(BaseSettings):
     reranker_model: str = "Xenova/ms-marco-MiniLM-L-6-v2"
     rerank_top_n: int = Field(default=10, gt=0)
 
+    fusion: Literal["rrf", "weighted"] = "rrf"
+    """Default fusion when a request does not choose one."""
+    bm25_weight: float = Field(default=1.0, ge=0)
+    dense_weight: float = Field(default=1.0, ge=0)
+    """Per-retriever fusion weights (RRF and weighted fusion both use them). Raise
+    ``dense_weight`` on corpora where lexical matches are mostly noise (see the SciFact
+    multi-passage results in the README)."""
     rrf_k: int = Field(default=60, ge=0)
     candidate_k: int = Field(default=50, gt=0)
     default_k: int = Field(default=8, gt=0, le=100)
@@ -47,3 +54,9 @@ class Settings(BaseSettings):
     answer_max_tokens: int = Field(default=4096, gt=0)
 
     log_level: str = "INFO"
+
+    @model_validator(mode="after")
+    def _some_weight(self) -> Settings:
+        if self.bm25_weight == 0 and self.dense_weight == 0:
+            raise ValueError("RAG_BM25_WEIGHT and RAG_DENSE_WEIGHT cannot both be 0")
+        return self
