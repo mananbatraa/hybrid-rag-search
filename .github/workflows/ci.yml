@@ -87,6 +87,13 @@ jobs:
         run: |
           ./scripts/fetch_beir.sh scifact
           uv run hybrid-rag eval --dataset data/beir/scifact --embedder fastembed --rerank --out results/scifact-bge --compare "Hybrid (RRF)" BM25 Dense
+      - name: BM25 pruning benchmark (exhaustive vs MaxScore, results must be identical)
+        run: |
+          mkdir -p results
+          uv run python scripts/bench_bm25.py | tee results/bm25-synthetic.md
+          if [ -f data/beir/scifact/corpus.jsonl ]; then
+            uv run python scripts/bench_bm25.py --dataset data/beir/scifact | tee results/bm25-scifact.md
+          fi
       - name: Faithfulness (Claude judge; needs the ANTHROPIC_API_KEY secret)
         if: ${{ env.ANTHROPIC_API_KEY != '' }}
         run: uv run hybrid-rag eval --dataset data/handbook --embedder fastembed --rerank --faithfulness 30 --out results/handbook-faithfulness
