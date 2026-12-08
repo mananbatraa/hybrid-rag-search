@@ -10,7 +10,8 @@ character span), and an **evaluation harness** (recall@k,
 MRR, nDCG, complete@k for multi-passage questions, LLM-judged faithfulness, per-query error
 analysis) that produces the tables below.
 Query-time **metadata filters** run inside both retrievers, answers can **stream over SSE**, and
-repeated searches hit an index-versioned **LRU cache**. A dependency-free **browser demo** at `/`
+repeated searches hit an index-versioned **LRU cache**. BM25 top-k uses exact **MaxScore dynamic
+pruning** (10-14x faster on a 100k-document corpus, results bit-identical to exhaustive scoring). A dependency-free **browser demo** at `/`
 shows each hit's BM25 and dense ranks, and streams cited answers with clickable `[n]` markers.
 
 The BM25 index, chunkers, fusion, metrics and citation handling are implemented from scratch;
@@ -467,6 +468,23 @@ What the numbers say:
   and the other drags a near miss into the top 3 (q33 "add or remove a cache server ...", 1.000 -> 0.631).
 <!-- /real-model-results -->
 
+### BM25 top-k pruning (MaxScore)
+
+`scripts/bench_bm25.py` runs every query through exhaustive scoring and through the pruned path,
+asserts identical results (ids, order and scores) and reports latency. Synthetic corpus: 100,000
+documents drawn from a Zipf word distribution (about 60 words each, 30k-term vocabulary), 300
+queries of 2-6 words sampled from random documents; single CPU core, warm term bounds:
+
+| k | exhaustive p50 / p95 (ms) | pruned p50 / p95 (ms) | mean speedup | identical |
+|---|---|---|---|---|
+| 10 | 60.53 / 133.51 | 1.31 / 20.45 | 13.9x | 300/300 |
+| 50 (hybrid candidate depth) | 64.52 / 141.94 | 2.20 / 32.14 | 10.1x | 300/300 |
+
+The first query after a write pays for computing its terms' bounds (6.2 ms/query on average over
+the first pass here, still 10x under exhaustive). On the 7-document handbook chapters there is
+nothing to prune and both paths take about 0.02 ms. CI reruns the benchmark on every push to main,
+on this corpus and on SciFact, and fails if any result differs.
+
 ## Design decisions
 
 - **RRF as the default fusion.** BM25 scores are unbounded and query dependent; cosine similarities
@@ -476,6 +494,15 @@ What the numbers say:
 - **BM25 written from scratch** with an inverted index, incremental add/remove (documents can be
   re-ingested or deleted), live IDF statistics and deterministic tie-breaking. A property-based test
   checks that incremental indexing equals bulk indexing and that removal fully restores state.
+- **Exact top-k pruning for BM25 (MaxScore, term-at-a-time).** Each query term's contribution is
+  bounded by its IDF times the largest tf-saturation value in its posting list (cached per term,
+  dropped on every write because the average length changes). Terms run rarest first; once the
+  k-th best partial score exceeds what the remaining terms could add, unseen documents cannot
+  enter the top k, so the long posting lists of common words only top up the candidates already
+  found, and candidates that cannot catch up are dropped. Both paths add each document's term
+  contributions in the same order, so pruned scores equal exhaustive ones bit for bit. Hypothesis
+  tests compare the two on random corpora, filters and k, and across interleaved adds and removes;
+  two targeted tests fail if either kind of write stops invalidating the cached bounds.
 - **The tokenizer keeps identifiers intact** (`max.poll.interval.ms`, `ERR_CONN_RESET`), which is
   exactly where lexical search beats embeddings.
 - **Chunks carry exact character offsets and a heading path.** Citations point at the real source
@@ -521,8 +548,8 @@ What the numbers say:
 ## Testing
 
 ```bash
-uv run pytest -q                       # 235 tests, offline (3 more need Qdrant or model downloads)
-uv run playwright install chromium     # once, for the demo page's browser tests (part of the 235)
+uv run pytest -q                       # 242 tests, offline (3 more need Qdrant or model downloads)
+uv run playwright install chromium     # once, for the demo page's browser tests (part of the 242)
 uv run ruff check src tests scripts && uv run ruff format --check src tests scripts
 uv run mypy                            # strict
 RAG_TEST_QDRANT_URL=http://localhost:6333 uv run pytest tests/test_vector_stores.py
@@ -541,7 +568,7 @@ survives an API restart.
 ```
 src/hybrid_rag/
   ingest/        chunking.py (fixed / sentence / markdown), loaders.py (+ front matter)
-  retrieval/     bm25.py, fusion.py (RRF, weighted), rerank.py, filters.py, hybrid.py (+ search cache)
+  retrieval/     bm25.py (+ MaxScore top-k), fusion.py (RRF, weighted), rerank.py, filters.py, hybrid.py (+ search cache)
   store/         memory.py (numpy), qdrant.py
   generation/    llm.py (Claude, streaming), answer.py (prompt, citation parsing, answer events)
   eval/          metrics.py, dataset.py (BEIR), passages.py (section-level qrels),
@@ -551,6 +578,6 @@ src/hybrid_rag/
   embeddings.py  index.py  service.py  config.py  cli.py
 data/handbook/   labeled evaluation set (docs/, corpus.jsonl, queries.jsonl, qrels/)
 data/handbook-chapters/   same docs as 7 long chapters, judged per section
-scripts/         build_handbook_dataset.py, fetch_beir.sh, smoke_api.py
+scripts/         build_handbook_dataset.py, fetch_beir.sh, smoke_api.py, bench_bm25.py
 docs/            screenshots
 ```

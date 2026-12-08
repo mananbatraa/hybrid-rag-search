@@ -188,3 +188,22 @@ Slot finished (Dec 5-6). Ideas if the project is revisited:
 - Benchmark dense-tilted weights (e.g. dense 2x) on SciFact and the chapters in the eval job.
 - Query-dependent fusion (route identifier-like queries to BM25-heavy weights).
 - Set an `ANTHROPIC_API_KEY` repo secret so CI runs the LLM-judged faithfulness step.
+
+## Improvement run - Dec 8, 1:20 PM (Phoenix)
+
+Done:
+- Exact MaxScore-style dynamic pruning for BM25 top-k (`BM25Index.search`, term-at-a-time):
+  per-term upper bounds (IDF x max tf-saturation factor, cached per term and dropped on every
+  add/remove), terms scored rarest first, admission stops once the k-th partial score beats what
+  the remaining terms could add, then candidates that cannot catch up are dropped. Exhaustive
+  scoring (`scores()`, `search(prune=False)`) uses the same term order, so scores are bit-identical.
+- Tests: Hypothesis equivalence on random corpora / filters / k, equivalence across interleaved
+  writes, bit-identical scores, pruning skips common-term postings (filter call count), and two
+  targeted invalidation tests (add, remove) verified to fail without invalidation.
+- `scripts/bench_bm25.py` (synthetic Zipf corpus or any BEIR dir; exits 1 on any difference); CI
+  eval job runs it on 100k synthetic docs and SciFact. 100k docs: k=10 13.9x, k=50 10.1x faster.
+
+Test status: 242 passed, 3 skipped locally (run in CI). ruff, ruff format, mypy --strict clean.
+
+Next ideas: query-dependent fusion weights (identifier-like queries -> BM25-heavy); block-max
+bounds or a numpy/CSR scoring path for the exhaustive fallback.
