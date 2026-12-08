@@ -480,10 +480,13 @@ queries of 2-6 words sampled from random documents; single CPU core, warm term b
 | 10 | 60.53 / 133.51 | 1.31 / 20.45 | 13.9x | 300/300 |
 | 50 (hybrid candidate depth) | 64.52 / 141.94 | 2.20 / 32.14 | 10.1x | 300/300 |
 
-The first query after a write pays for computing its terms' bounds (6.2 ms/query on average over
-the first pass here, still 10x under exhaustive). On the 7-document handbook chapters there is
-nothing to prune and both paths take about 0.02 ms. CI reruns the benchmark on every push to main,
-on this corpus and on SciFact, and fails if any result differs.
+On real text the gain grows with corpus size. SciFact (5,183 abstracts, its 300 test claims as
+queries, CI runner): k=10 p50 0.74 -> 0.30 ms (2.2x mean), k=50 0.79 -> 0.54 ms (1.3x), 300/300
+identical; the claims are long and full of mid-frequency terms, and 5k documents leave little to
+skip. The first query after a write pays for computing its terms' bounds (6.2 ms/query on average
+over the first synthetic pass, still 10x under exhaustive). On the 7-document handbook chapters
+there is nothing to prune and both paths take about 0.02 ms. CI reruns the benchmark on every push
+to main, on the synthetic corpus and on SciFact, and fails if any result differs.
 
 ## Design decisions
 

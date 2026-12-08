@@ -201,7 +201,7 @@ Done:
   writes, bit-identical scores, pruning skips common-term postings (filter call count), and two
   targeted invalidation tests (add, remove) verified to fail without invalidation.
 - `scripts/bench_bm25.py` (synthetic Zipf corpus or any BEIR dir; exits 1 on any difference); CI
-  eval job runs it on 100k synthetic docs and SciFact. 100k docs: k=10 13.9x, k=50 10.1x faster.
+  eval job runs it on 100k synthetic docs and SciFact. 100k docs: k=10 13.9x, k=50 10.1x faster; SciFact (5k docs) 2.2x / 1.3x; CI run 48154481783 all green.
 
 Test status: 242 passed, 3 skipped locally (run in CI). ruff, ruff format, mypy --strict clean.
 
