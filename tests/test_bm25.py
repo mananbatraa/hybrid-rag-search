@@ -109,3 +109,130 @@ def test_incremental_equals_bulk_and_remove_restores(docs: dict[str, str], query
     for key in a:
         assert a[key] == pytest.approx(b[key])
     assert incremental.vocabulary_size == bulk.vocabulary_size
+
+
+# -- top-k pruning (MaxScore) -------------------------------------------------------
+
+_VOCAB = ["raft", "log", "bloom", "cache", "queue", "lock", "the", "node", "leader", "fsync"]
+
+
+@settings(max_examples=150, deadline=None)
+@given(
+    docs=st.lists(st.lists(st.sampled_from(_VOCAB), min_size=1, max_size=30).map(" ".join), min_size=1, max_size=60),
+    query=st.lists(st.sampled_from([*_VOCAB, "zzz"]), min_size=1, max_size=6).map(" ".join),
+    k=st.integers(min_value=1, max_value=12),
+    keep=st.integers(min_value=1, max_value=4),
+)
+def test_pruned_search_equals_exhaustive(docs: list[str], query: str, k: int, keep: int) -> None:
+    idx = BM25Index()
+    idx.add((f"d{i:02d}", text) for i, text in enumerate(docs))
+
+    def allow(item_id: str) -> bool:
+        return int(item_id[1:]) % keep == 0
+
+    assert idx.search(query, k) == idx.search(query, k, prune=False)
+    assert idx.search(query, k, allow) == idx.search(query, k, allow, prune=False)
+
+
+def test_pruned_scores_are_bit_identical_to_exhaustive_scores() -> None:
+    idx = _index()
+    idx.add([("e", "leader leader election log raft raft raft"), ("f", "log log log followers")])
+    exhaustive = idx.scores("raft leader log election")
+    for item_id, score in idx.search("raft leader log election", 2):
+        assert score == exhaustive[item_id]  # same summation order, not just approx
+
+
+def _skewed_index(n: int = 400) -> BM25Index:
+    """One rare, decisive term and one term in every document."""
+    idx = BM25Index()
+    idx.add((f"d{i:03d}", "common filler words here" + (" fsync fsync" if i < 5 else "")) for i in range(n))
+    return idx
+
+
+def test_pruning_skips_postings_of_common_terms() -> None:
+    idx = _skewed_index()
+    calls: list[str] = []
+
+    def allow(item_id: str) -> bool:
+        calls.append(item_id)
+        return True
+
+    assert idx.search("fsync common", 3, allow) == idx.search("fsync common", 3, prune=False)
+    # Only the five 'fsync' documents were ever admitted; the 400-long 'common' posting list
+    # just topped up their scores. Exhaustive scoring would consult the filter 400 times.
+    assert len(calls) == 5
+
+
+def test_bounds_are_invalidated_by_writes() -> None:
+    idx = BM25Index()
+    idx.add((f"f{i:02d}", "filler words only") for i in range(90))
+    idx.add((f"a{i}", "alpha one two three") for i in range(3))
+    idx.add((f"b{i}", "beta one two three") for i in range(4))
+    # 'alpha' is rarer, so it is scored first; the 'beta' bound is then too small for a
+    # 'beta' document to catch up and they are skipped.
+    assert idx.search("alpha beta", 1)[0][0] == "a0"
+    # A document that repeats 'beta' raises its bound above the alpha documents' scores.
+    # A stale cached bound would prune it away and still answer 'a0'.
+    idx.add([("b9", "beta beta beta beta beta beta")])
+    assert idx.search("alpha beta", 1) == idx.search("alpha beta", 1, prune=False)
+    assert idx.search("alpha beta", 1)[0][0] == "b9"
+    idx.remove(["b9"])
+    assert idx.search("alpha beta", 1)[0][0] == "a0"
+
+
+def test_bounds_are_invalidated_by_removals() -> None:
+    # Removing the two short documents raises the average length, which raises every
+    # tf-saturation factor; a bound cached before the removal would prune 'b1' (found by
+    # a random search against a variant that kept its bounds across removals).
+    idx = BM25Index()
+    idx.add(
+        [
+            ("f0", "x"),
+            ("f1", "x"),
+            ("a0", "alpha x x x x"),
+            ("a1", "alpha x x x x x x"),
+            ("a2", "alpha alpha x x x x x x"),
+            ("b0", "beta x x x"),
+            ("b1", "beta beta x x x x x"),
+            ("b2", "beta beta x x x x x x"),
+        ]
+    )
+    idx.search("alpha beta", 1)
+    idx.remove(["f0", "f1"])
+    assert idx.search("alpha beta", 1) == idx.search("alpha beta", 1, prune=False)
+
+
+def test_filter_that_rejects_everything_returns_nothing() -> None:
+    assert _skewed_index().search("fsync common", 3, lambda _: False) == []
+
+
+@settings(max_examples=150, deadline=None)
+@given(
+    initial=st.lists(st.lists(st.sampled_from(_VOCAB), min_size=1, max_size=20).map(" ".join), max_size=30),
+    writes=st.lists(
+        st.tuples(
+            st.booleans(),
+            st.integers(min_value=0, max_value=40),
+            st.lists(st.sampled_from(_VOCAB), min_size=1, max_size=20).map(" ".join),
+        ),
+        min_size=1,
+        max_size=8,
+    ),
+    queries=st.lists(st.lists(st.sampled_from(_VOCAB), min_size=1, max_size=4).map(" ".join), min_size=1, max_size=3),
+    k=st.integers(min_value=1, max_value=5),
+)
+def test_pruned_search_stays_exact_across_writes(
+    initial: list[str], writes: list[tuple[bool, int, str]], queries: list[str], k: int
+) -> None:
+    """Cached term bounds must never survive a write that changes them."""
+    idx = BM25Index()
+    idx.add((f"d{i}", text) for i, text in enumerate(initial))
+    for is_add, n, text in writes:
+        for q in queries:  # warm the bounds before every write
+            assert idx.search(q, k) == idx.search(q, k, prune=False)
+        if is_add:
+            idx.add([(f"d{n}", text)])
+        else:
+            idx.remove([f"d{n}"])
+    for q in queries:
+        assert idx.search(q, k) == idx.search(q, k, prune=False)
