@@ -207,3 +207,29 @@ Test status: 242 passed, 3 skipped locally (run in CI). ruff, ruff format, mypy 
 
 Next ideas: query-dependent fusion weights (identifier-like queries -> BM25-heavy); block-max
 bounds or a numpy/CSR scoring path for the exhaustive fallback.
+
+## Improvement run - Dec 14, 3:20 AM (Phoenix)
+
+Done:
+- Query-adaptive fusion (`retrieval/routing.py`): each hybrid query is routed from its text alone.
+  `lexical` (>= 1/3 of content words identifier-like: letters+digits, 3+ digit codes, snake_case,
+  dotted.names, camelCase/PascalCase, ALLCAPS, Header-Names) multiplies the BM25 weight by
+  `RAG_ADAPTIVE_BOOST` (2); `semantic` (no identifiers, >= 4 content words) multiplies the dense
+  weight; `balanced` leaves weights alone. Works with RRF and weighted fusion; weight 0 stays 0.
+- Off by default (`RAG_ADAPTIVE_FUSION`); per-request `adaptive`; `/search` returns `route`
+  (route, identifiers, weights); `/stats` reports `adaptive` / `adaptive_boost`; demo page toggle
+  shows the route in the results title; `hybrid-rag search --adaptive`; cache key covers it.
+- Eval: "Hybrid (weighted, adaptive)" and "Hybrid (RRF, adaptive)" rows plus an nDCG@10 table per
+  route in every report (`routes` counts in the JSON).
+- Tests: identifier/route examples, Hypothesis property (at most one weight scaled, by exactly the
+  boost), adaptive search == search with the routed weights (both fusions), cache separation, API,
+  CLI, settings validation, route table, a demo-page browser test.
+
+Results (CI run 49264912820): weighted + adaptive is the best non-reranked config on SciFact
+(nDCG@10 0.733 vs 0.729 weighted, 0.719 dense; multi-passage recall@10 0.777 -> 0.799); the lexical
+route gains 0.010-0.013 on handbook identifier queries with both fusions; the semantic route hurts
+RRF on the handbook (0.929 -> 0.897). Default stays off; README explains when to enable it.
+
+Test status: 300 passed, 3 skipped locally (run in CI). ruff, ruff format, mypy --strict clean.
+
+Next ideas: per-route boosts (lexical-only for RRF); numpy/CSR exhaustive BM25 path.

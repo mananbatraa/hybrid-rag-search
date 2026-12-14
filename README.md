@@ -11,7 +11,8 @@ MRR, nDCG, complete@k for multi-passage questions, LLM-judged faithfulness, per-
 analysis) that produces the tables below.
 Query-time **metadata filters** run inside both retrievers, answers can **stream over SSE**, and
 repeated searches hit an index-versioned **LRU cache**. BM25 top-k uses exact **MaxScore dynamic
-pruning** (10-14x faster on a 100k-document corpus, results bit-identical to exhaustive scoring). A dependency-free **browser demo** at `/`
+pruning** (10-14x faster on a 100k-document corpus, results bit-identical to exhaustive scoring), and
+**query-adaptive fusion** can tilt each query toward BM25 or dense from its surface form. A dependency-free **browser demo** at `/`
 shows each hit's BM25 and dense ranks, and streams cited answers with clickable `[n]` markers.
 
 The BM25 index, chunkers, fusion, metrics and citation handling are implemented from scratch;
@@ -142,7 +143,7 @@ Interactive docs at `/docs`. Every response carries a `Server-Timing` header.
 | `POST` | `/documents` | Ingest up to 1000 documents; re-ingesting an id replaces it |
 | `GET` | `/documents` | Indexed documents (`limit`/`offset`): title, chunk count, section refs, metadata |
 | `DELETE` | `/documents/{id}` | Remove a document from every index |
-| `POST` | `/search` | Ranked chunks; `mode` = `hybrid` / `bm25` / `dense`, `fusion` = `rrf` / `weighted`, `rerank` |
+| `POST` | `/search` | Ranked chunks; `mode` = `hybrid` / `bm25` / `dense`, `fusion` = `rrf` / `weighted`, `rerank`, `adaptive` (response then carries the query's `route` and weights) |
 | `POST` | `/answer` | Claude answer with citations (503 without credentials, 422 on refusal) |
 | `POST` | `/answer/stream` | The same answer as Server-Sent Events: `sources`, `delta`..., then `done` or `error` |
 | `GET` | `/stats` | Document, chunk, vector and vocabulary counts, active models, cache hit/miss counts, retrieval defaults (fusion, weights, depths) |
@@ -241,6 +242,7 @@ Environment variables (or `.env`), all prefixed `RAG_`:
 | `RAG_RERANK_TOP_N` | `10` | fused candidates rescored by the cross-encoder (top 10 matched top 30 quality at about a third of the latency) |
 | `RAG_FUSION` | `rrf` | default fusion when a request does not set `fusion`: `rrf` or `weighted` |
 | `RAG_BM25_WEIGHT` / `RAG_DENSE_WEIGHT` | `1.0` / `1.0` | per-retriever fusion weights (both fusions); `0` turns a retriever off in the fused list |
+| `RAG_ADAPTIVE_FUSION` / `RAG_ADAPTIVE_BOOST` | `false` / `2.0` | [query-adaptive fusion](#query-adaptive-fusion): multiply the BM25 weight for identifier-heavy queries, the dense weight for natural-language ones; requests can set `adaptive` |
 | `RAG_CANDIDATE_K` / `RAG_RRF_K` | `50` / `60` | first-stage depth per retriever; RRF constant |
 | `RAG_CACHE_SIZE` | `256` | LRU entries of search results (per process); `0` disables |
 | `RAG_ANTHROPIC_MODEL` | `claude-opus-5-5` | model for answers and the faithfulness judge |
@@ -468,6 +470,50 @@ What the numbers say:
   and the other drags a near miss into the top 3 (q33 "add or remove a cache server ...", 1.000 -> 0.631).
 <!-- /real-model-results -->
 
+### Query-adaptive fusion
+
+Fixed fusion weights are one compromise for two kinds of query. BM25 is near perfect on exact
+identifiers (`SQLSTATE 40001`, `max.poll.interval.ms`, `prevLogIndex`) that an embedding model blurs
+into their neighbourhood; dense retrieval wins on paraphrases that share few words with the answer.
+`retrieval/routing.py` classifies each hybrid query from its text alone (microseconds, no model, no
+training data) and multiplies one retriever's fusion weight by `RAG_ADAPTIVE_BOOST` (default 2):
+
+| Route | When | Weights |
+|---|---|---|
+| `lexical` | at least a third of the content words look like identifiers: letters + digits (`BM25`, `X25519`), codes of 3+ digits (`429`), `snake_case`, `dotted.names`, `camelCase` / `PascalCase`, `ALLCAPS`, `Header-Names` | BM25 x boost |
+| `semantic` | no identifiers and at least 4 content words (a question or a claim) | dense x boost |
+| `balanced` | anything else (short keyword queries, one identifier inside a sentence) | unchanged |
+
+Weights are multiplied, not replaced, so it composes with `RAG_BM25_WEIGHT` / `RAG_DENSE_WEIGHT`
+and a retriever switched off with weight 0 stays off. Turn it on per server
+(`RAG_ADAPTIVE_FUSION=true`) or per request (`"adaptive": true`); `/search` then returns the route,
+the identifiers it found and the weights used, and `hybrid-rag search --adaptive` prints them.
+Every eval report now has an nDCG@10 table per route, so the effect is visible where it happens
+(CI run 49264912820, bge-small, same setup as the tables above):
+
+| nDCG@10 | handbook lexical (13) | handbook semantic (44) | chapters lexical (13) | SciFact semantic (140) | SciFact all (300) |
+|---|---:|---:|---:|---:|---:|
+| Hybrid (weighted) | 0.984 | 0.919 | 0.982 | 0.745 | 0.729 |
+| Hybrid (weighted, adaptive) | **0.997** | 0.913 | **0.994** | **0.752** | **0.733** |
+| Hybrid (RRF) | 0.974 | **0.929** | 0.971 | 0.718 | 0.713 |
+| Hybrid (RRF, adaptive) | 0.984 | 0.897 | 0.981 | 0.710 | 0.710 |
+
+- **Weighted fusion + routing is the best configuration without a reranker on SciFact** (nDCG@10
+  0.733, recall@10 0.858, hit@1 0.617; dense alone 0.719, RRF 0.713, RRF + MiniLM rerank 0.718 at
+  20x the latency). On SciFact's 23 multi-abstract claims it also lifts recall@10 from 0.777 to 0.799
+  and complete@10 from 0.565 to 0.609, matching dense alone, which was the gap the fixed weights
+  left open.
+- **The lexical route helps with both fusions**: identifier queries gain 0.010-0.013 nDCG@10 on
+  both handbook splits, and with weighted fusion they reach 0.997 / 0.994.
+- **The semantic route hurts RRF on the handbook** (0.929 -> 0.897): BM25 is the stronger retriever
+  even on handbook paraphrases (0.931 vs 0.849 for dense), since most still carry a rare keyword, and
+  in RRF a 2x weight lets dense's ranking outvote BM25's first place. Min-max weighted fusion
+  keeps BM25's large score margin, so it loses only 0.006 there while gaining on SciFact.
+- Overall nDCG@10 on the handbook splits is flat for weighted fusion (0.942 -> 0.940,
+  0.931 -> 0.932) and down for RRF (0.947 -> 0.928). Routing therefore stays **off by default**;
+  `RAG_FUSION=weighted RAG_ADAPTIVE_FUSION=true` is the setting to use on corpora where dense is the
+  stronger retriever (SciFact-like prose), and the per-route table tells you which case you are in.
+
 ### BM25 top-k pruning (MaxScore)
 
 `scripts/bench_bm25.py` runs every query through exhaustive scoring and through the pruned path,
@@ -551,8 +597,8 @@ to main, on the synthetic corpus and on SciFact, and fails if any result differs
 ## Testing
 
 ```bash
-uv run pytest -q                       # 242 tests, offline (3 more need Qdrant or model downloads)
-uv run playwright install chromium     # once, for the demo page's browser tests (part of the 242)
+uv run pytest -q                       # 300 tests, offline (3 more need Qdrant or model downloads)
+uv run playwright install chromium     # once, for the demo page's browser tests (part of the 300)
 uv run ruff check src tests scripts && uv run ruff format --check src tests scripts
 uv run mypy                            # strict
 RAG_TEST_QDRANT_URL=http://localhost:6333 uv run pytest tests/test_vector_stores.py
@@ -571,7 +617,7 @@ survives an API restart.
 ```
 src/hybrid_rag/
   ingest/        chunking.py (fixed / sentence / markdown), loaders.py (+ front matter)
-  retrieval/     bm25.py (+ MaxScore top-k), fusion.py (RRF, weighted), rerank.py, filters.py, hybrid.py (+ search cache)
+  retrieval/     bm25.py (+ MaxScore top-k), fusion.py (RRF, weighted), routing.py (adaptive weights), rerank.py, filters.py, hybrid.py (+ search cache)
   store/         memory.py (numpy), qdrant.py
   generation/    llm.py (Claude, streaming), answer.py (prompt, citation parsing, answer events)
   eval/          metrics.py, dataset.py (BEIR), passages.py (section-level qrels),
