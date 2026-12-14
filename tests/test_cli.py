@@ -8,6 +8,15 @@ import pytest
 from hybrid_rag.cli import main
 from tests.conftest import HANDBOOK
 
+NO_RERANK_CONFIGS = {
+    "BM25",
+    "Dense",
+    "Hybrid (weighted)",
+    "Hybrid (RRF)",
+    "Hybrid (weighted, adaptive)",
+    "Hybrid (RRF, adaptive)",
+}
+
 
 @pytest.fixture(autouse=True)
 def _env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -34,7 +43,7 @@ def test_eval_writes_outputs(tmp_path: Path, capsys: pytest.CaptureFixture[str])
     md = out.with_suffix(".md").read_text()
     assert "| Hybrid (RRF) |" in md and "chunking strategies" in md
     data = json.loads(out.with_suffix(".json").read_text())
-    assert {r["name"] for r in data["retrieval"]} == {"BM25", "Dense", "Hybrid (weighted)", "Hybrid (RRF)"}
+    assert {r["name"] for r in data["retrieval"]} == NO_RERANK_CONFIGS
     assert len(data["chunking"]) == 6
     assert "recall@10" in capsys.readouterr().out
 
@@ -83,7 +92,7 @@ def test_eval_compare_and_per_query(tmp_path: Path, capsys: pytest.CaptureFixtur
     comparisons = json.loads(out.with_suffix(".json").read_text())["comparisons"]
     assert [c["baseline"] for c in comparisons] == ["BM25", "Dense"]
     rows = [json.loads(line) for line in per_query.read_text().splitlines()]
-    assert len(rows) == 12 and set(rows[0]["configs"]) == {"BM25", "Dense", "Hybrid (weighted)", "Hybrid (RRF)"}
+    assert len(rows) == 12 and set(rows[0]["configs"]) == NO_RERANK_CONFIGS
     with pytest.raises(SystemExit, match="unknown configuration"):
         main([*args, "--compare", "Nope", "BM25"])
 
@@ -125,7 +134,7 @@ def test_eval_reports_multi_passage_queries(tmp_path: Path) -> None:
     assert "| complete@10 |" in section and "p50 ms" not in section.split("###")[0]
     data = json.loads(out.with_suffix(".json").read_text())["multi_passage"]
     assert data["queries"] == ["q43"] + [f"q{n}" for n in range(61, 69)]
-    assert {r["name"] for r in data["results"]} == {"BM25", "Dense", "Hybrid (weighted)", "Hybrid (RRF)"}
+    assert {r["name"] for r in data["results"]} == NO_RERANK_CONFIGS
     assert all(0.0 <= r["complete@10"] <= 1.0 for r in data["results"])
 
 

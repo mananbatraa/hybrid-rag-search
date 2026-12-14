@@ -20,7 +20,9 @@ from hybrid_rag.eval.retrieval import (
     comparison_markdown,
     evaluate_retrieval,
     multi_passage_queries,
+    queries_by_route,
     results_table,
+    route_table,
     subset_results,
 )
 from hybrid_rag.ingest.loaders import load_directory, load_jsonl
@@ -45,8 +47,15 @@ def _cmd_search(args: argparse.Namespace) -> int:
     from hybrid_rag.service import build_service
 
     svc = build_service(with_llm=False)
-    cfg = svc.retriever.config.with_overrides(mode=SearchMode(args.mode) if args.mode else None)
+    cfg = svc.retriever.config.with_overrides(
+        mode=SearchMode(args.mode) if args.mode else None, adaptive=True if args.adaptive else None
+    )
     flt = parse_cli_filter(args.filter)
+    routed = svc.retriever.route(args.query, cfg)
+    if routed is not None:
+        weights = ", ".join(f"{k} x{v:g}" for k, v in routed.weights.items())
+        ids = f" identifiers {list(routed.identifiers)}" if routed.identifiers else ""
+        print(f"route: {routed.route.value} ({weights}){ids}")
     for i, hit in enumerate(svc.search(args.query, args.k, cfg, flt), 1):
         ranks = ", ".join(f"{k}#{v}" for k, v in hit.ranks.items())
         print(f"{i:2}. {hit.chunk.id}  score={hit.score:.4f}  [{ranks}]")
@@ -104,6 +113,10 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     )
     md.append(results_table(results))
     sections["retrieval"] = [{"name": r.config.name, **r.metrics, "p50_ms": r.latency_ms_p50} for r in results]
+    groups = queries_by_route(dataset.judged_queries)
+    md += ["", f"### {dataset.name} - by query route (adaptive fusion router)", ""]
+    md.append(route_table(results, groups))
+    sections["routes"] = {g: len(ids) for g, ids in groups.items()}
     multi = multi_passage_queries(dataset.qrels)
     multi = [q for q in multi if q in dataset.judged_queries]
     if multi:
@@ -234,6 +247,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("query")
     s.add_argument("-k", type=int, default=8)
     s.add_argument("--mode", choices=[m.value for m in SearchMode])
+    s.add_argument("--adaptive", action="store_true", help="tilt fusion weights per query (see README)")
     s.add_argument("--filter", action="append", default=[], metavar="COND", help=_FILTER_HELP)
     s.set_defaults(func=_cmd_search)
 

@@ -28,6 +28,7 @@ from hybrid_rag.index import Index
 from hybrid_rag.ingest.chunking import make_chunker
 from hybrid_rag.retrieval.hybrid import Fusion, HybridRetriever, RetrievalConfig, SearchMode
 from hybrid_rag.retrieval.rerank import Reranker
+from hybrid_rag.retrieval.routing import Route, route_query
 
 log = logging.getLogger(__name__)
 
@@ -38,6 +39,7 @@ class EvalConfig:
     mode: SearchMode = SearchMode.HYBRID
     fusion: Fusion = Fusion.RRF
     rerank: bool = False
+    adaptive: bool = False
     chunker: str = "markdown"
     chunk_size: int = 160
     chunk_overlap: int = 1
@@ -57,6 +59,8 @@ DEFAULT_CONFIGS: tuple[EvalConfig, ...] = (
     EvalConfig("Dense", mode=SearchMode.DENSE),
     EvalConfig("Hybrid (weighted)", fusion=Fusion.WEIGHTED),
     EvalConfig("Hybrid (RRF)"),
+    EvalConfig("Hybrid (weighted, adaptive)", fusion=Fusion.WEIGHTED, adaptive=True),
+    EvalConfig("Hybrid (RRF, adaptive)", adaptive=True),
     EvalConfig("Hybrid (RRF) + rerank", rerank=True),
 )
 
@@ -111,7 +115,12 @@ def evaluate_retrieval(
         retriever = HybridRetriever(
             indexes[key],
             RetrievalConfig(
-                mode=cfg.mode, fusion=cfg.fusion, rerank=cfg.rerank, candidate_k=candidate_k, rerank_top_n=rerank_top_n
+                mode=cfg.mode,
+                fusion=cfg.fusion,
+                rerank=cfg.rerank,
+                adaptive=cfg.adaptive,
+                candidate_k=candidate_k,
+                rerank_top_n=rerank_top_n,
             ),
             reranker,
         )
@@ -160,6 +169,41 @@ def results_table(results: Sequence[EvalResult], columns: Sequence[str] | None =
 
 
 MULTI_PASSAGE_COLUMNS: tuple[str, ...] = ("recall@5", "recall@10", "complete@5", "complete@10")
+
+
+def queries_by_route(queries: dict[str, str]) -> dict[str, list[str]]:
+    """Query ids grouped by the adaptive router's route (lexical, semantic, balanced)."""
+    groups: dict[str, list[str]] = {r.value: [] for r in Route}
+    for qid, text in queries.items():
+        groups[route_query(text, {}).route.value].append(qid)
+    return groups
+
+
+def route_table(results: Sequence[EvalResult], groups: dict[str, list[str]], metric: str = "ndcg@10") -> str:
+    """``metric`` per configuration (rows) and query route (columns), plus the overall mean."""
+    names = [g for g, ids in groups.items() if ids]
+    if not results or not names:
+        return "_no results_"
+    table: dict[str, dict[str, float]] = {}
+    for r in results:
+        row = {}
+        for g in names:
+            vals = [r.per_query[q][metric] for q in groups[g] if q in r.per_query]
+            row[g] = statistics.fmean(vals) if vals else 0.0
+        row["all"] = r.metrics.get(metric, 0.0)
+        table[r.config.name] = row
+    cols = [*names, "all"]
+    best = {c: max(row[c] for row in table.values()) for c in cols}
+    header = (
+        f"| Configuration ({metric}) | "
+        + " | ".join(f"{g} ({len(groups[g])})" if g != "all" else "all" for g in cols)
+        + " |"
+    )
+    lines = [header, "|---|" + "---:|" * len(cols)]
+    for name, row in table.items():
+        cells = [f"**{row[c]:.3f}**" if abs(row[c] - best[c]) < 1e-12 else f"{row[c]:.3f}" for c in cols]
+        lines.append(f"| {name} | " + " | ".join(cells) + " |")
+    return "\n".join(lines)
 
 
 def multi_passage_queries(qrels: dict[str, dict[str, int]]) -> list[str]:
