@@ -26,6 +26,7 @@ from hybrid_rag.api.schemas import (
     IngestResponse,
     RetrievalDefaults,
     RetrievalOptions,
+    RouteOut,
     SearchRequest,
     SearchResponse,
     StatsResponse,
@@ -50,7 +51,9 @@ Service = Annotated[RagService, Depends(get_service)]
 def _config(service: RagService, opts: RetrievalOptions) -> RetrievalConfig:
     if opts.rerank and service.retriever.reranker is None:
         raise HTTPException(400, "reranking is not enabled on this server (RAG_RERANKER=cross-encoder)")
-    return service.retriever.config.with_overrides(mode=opts.mode, fusion=opts.fusion, rerank=opts.rerank)
+    return service.retriever.config.with_overrides(
+        mode=opts.mode, fusion=opts.fusion, rerank=opts.rerank, adaptive=opts.adaptive
+    )
 
 
 def sse(event: str, data: object) -> str:
@@ -141,6 +144,8 @@ def create_app(service: RagService | None = None) -> FastAPI:
                 candidate_k=cfg.candidate_k,
                 rerank=cfg.rerank,
                 rerank_top_n=cfg.rerank_top_n,
+                adaptive=cfg.adaptive,
+                adaptive_boost=cfg.adaptive_boost,
             ),
         )
 
@@ -181,7 +186,13 @@ def create_app(service: RagService | None = None) -> FastAPI:
     def search(body: SearchRequest, svc: Service) -> SearchResponse:
         cfg = _config(svc, body)
         hits = svc.search(body.query, body.k or svc.settings.default_k, cfg, body.metadata_filter())
-        return SearchResponse(query=body.query, mode=cfg.mode, hits=[HitOut.from_hit(h) for h in hits])
+        routed = svc.retriever.route(body.query, cfg)
+        return SearchResponse(
+            query=body.query,
+            mode=cfg.mode,
+            route=RouteOut.from_route(routed) if routed is not None else None,
+            hits=[HitOut.from_hit(h) for h in hits],
+        )
 
     @app.post("/answer", response_model=AnswerResponse)
     def answer(body: AnswerRequest, svc: Service) -> AnswerResponse:

@@ -96,6 +96,8 @@ def build_service(settings: Settings | None = None, *, with_llm: bool | None = N
         candidate_k=settings.candidate_k,
         rerank=reranker is not None,
         rerank_top_n=settings.rerank_top_n,
+        adaptive=settings.adaptive_fusion,
+        adaptive_boost=settings.adaptive_boost,
     )
     cache = SearchCache(settings.cache_size) if settings.cache_size > 0 else None
     retriever = HybridRetriever(index, config, reranker, cache)

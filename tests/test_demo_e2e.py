@@ -125,6 +125,18 @@ def test_search_shows_ranked_hits_with_sections(page: Page) -> None:
     expect(page.locator("#results-title")).to_have_text("Results (hybrid)")
 
 
+def test_adaptive_fusion_shows_the_query_route(page: Page) -> None:
+    expect(page.locator("#adaptive")).not_to_be_checked()  # server default is off
+    page.fill("#query", "AppendEntries RPC replication")
+    page.check("#adaptive")
+    page.click("#search-btn")
+    expect(page.locator("#results-title")).to_have_text("Results (hybrid, lexical route: bm25 \u00d72, dense \u00d71)")
+    expect(page.locator("#hits li.hit").first).to_have_attribute("data-ref", "raft#log-replication")
+    page.select_option("#mode", "bm25")  # routing only applies to hybrid search
+    page.click("#search-btn")
+    expect(page.locator("#results-title")).to_have_text("Results (bm25)")
+
+
 def test_bm25_mode_and_metadata_filter(page: Page) -> None:
     page.fill("#query", "relay broker leader")
     page.select_option("#mode", "bm25")

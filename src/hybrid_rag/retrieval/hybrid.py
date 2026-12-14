@@ -13,6 +13,7 @@ from hybrid_rag.models import SearchHit
 from hybrid_rag.retrieval.filters import MetadataFilter
 from hybrid_rag.retrieval.fusion import reciprocal_rank_fusion, weighted_score_fusion
 from hybrid_rag.retrieval.rerank import Reranker
+from hybrid_rag.retrieval.routing import QueryRoute, route_query
 
 
 class SearchMode(StrEnum):
@@ -37,6 +38,14 @@ class RetrievalConfig:
     rerank: bool = False
     rerank_top_n: int = 10
     """How many fused candidates the cross-encoder rescores (it is the expensive stage)."""
+    adaptive: bool = False
+    """Tilt the fusion weights per query (see :mod:`hybrid_rag.retrieval.routing`)."""
+    adaptive_boost: float = 2.0
+    """Multiplier the router applies to the favoured retriever's weight."""
+
+    def __post_init__(self) -> None:
+        if self.adaptive_boost < 1:
+            raise ValueError("adaptive_boost must be >= 1")
 
     def with_overrides(self, **kwargs: object) -> RetrievalConfig:
         return replace(self, **{k: v for k, v in kwargs.items() if v is not None})  # type: ignore[arg-type]
@@ -50,6 +59,8 @@ class RetrievalConfig:
             tuple(sorted(self.weights.items())),
             self.rerank,
             self.rerank_top_n,
+            self.adaptive,
+            self.adaptive_boost if self.adaptive else None,
         )
 
 
@@ -139,6 +150,13 @@ class HybridRetriever:
             self.cache.put(key, hits)
         return hits
 
+    def route(self, query: str, config: RetrievalConfig | None = None) -> QueryRoute | None:
+        """How an adaptive hybrid search would weight ``query``; ``None`` when routing is off."""
+        cfg = config or self.config
+        if cfg.mode is not SearchMode.HYBRID or not cfg.adaptive:
+            return None
+        return route_query(query, cfg.weights, cfg.adaptive_boost)
+
     def _search(self, query: str, k: int, cfg: RetrievalConfig, flt: MetadataFilter | None) -> list[SearchHit]:
         depth = max(cfg.candidate_k, k)
         lists: dict[str, list[tuple[str, float]]] = {}
@@ -150,12 +168,14 @@ class HybridRetriever:
 
         ranks = {name: {cid: r for r, (cid, _) in enumerate(res, 1)} for name, res in lists.items()}
         if cfg.mode is SearchMode.HYBRID:
+            routed = self.route(query, cfg)
+            weights = routed.weights if routed is not None else cfg.weights
             if cfg.fusion is Fusion.RRF:
                 fused = reciprocal_rank_fusion(
-                    {n: [cid for cid, _ in res] for n, res in lists.items()}, k=cfg.rrf_k, weights=cfg.weights
+                    {n: [cid for cid, _ in res] for n, res in lists.items()}, k=cfg.rrf_k, weights=weights
                 )
             else:
-                fused = weighted_score_fusion(lists, weights=cfg.weights)
+                fused = weighted_score_fusion(lists, weights=weights)
         else:
             fused = next(iter(lists.values()))
 

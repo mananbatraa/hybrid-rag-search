@@ -10,6 +10,7 @@ from hybrid_rag.generation.answer import Answer, Citation
 from hybrid_rag.models import SearchHit
 from hybrid_rag.retrieval.filters import MetadataFilter
 from hybrid_rag.retrieval.hybrid import Fusion, SearchMode
+from hybrid_rag.retrieval.routing import QueryRoute, Route
 
 
 class DocumentIn(BaseModel):
@@ -87,6 +88,9 @@ class RetrievalOptions(BaseModel):
     mode: SearchMode | None = None
     fusion: Fusion | None = None
     rerank: bool | None = None
+    adaptive: bool | None = Field(
+        None, description="tilt fusion weights per query (identifiers -> BM25, natural language -> dense)"
+    )
     filter: FilterIn | None = None
 
     def metadata_filter(self) -> MetadataFilter | None:
@@ -134,9 +138,22 @@ class HitOut(BaseModel):
         )
 
 
+class RouteOut(BaseModel):
+    """How an adaptive hybrid search weighted this query."""
+
+    route: Route
+    identifiers: list[str]
+    weights: dict[str, float]
+
+    @classmethod
+    def from_route(cls, r: QueryRoute) -> RouteOut:
+        return cls(route=r.route, identifiers=list(r.identifiers), weights=r.weights)
+
+
 class SearchResponse(BaseModel):
     query: str
     mode: SearchMode
+    route: RouteOut | None = Field(None, description="set when adaptive fusion weighted the query")
     hits: list[HitOut]
 
 
@@ -225,6 +242,8 @@ class RetrievalDefaults(BaseModel):
     candidate_k: int
     rerank: bool
     rerank_top_n: int
+    adaptive: bool
+    adaptive_boost: float
 
 
 class StatsResponse(BaseModel):

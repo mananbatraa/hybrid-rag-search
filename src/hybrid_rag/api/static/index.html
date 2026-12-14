@@ -81,6 +81,7 @@
       </label>
       <label>k <input id="k" type="number" min="1" max="100" value="5" style="width: 64px" aria-label="k"></label>
       <label><input id="rerank" type="checkbox"> rerank</label>
+      <label title="tilt fusion per query: identifiers toward BM25, natural language toward dense"><input id="adaptive" type="checkbox"> adaptive</label>
       <input id="filter" type="text" placeholder="filter, e.g. team=platform year>=2024 doc_id=raft" aria-label="Filter">
     </div>
   </form>
@@ -147,6 +148,7 @@ function parseFilter(text) {
 function options() {
   const body = { mode: $("mode").value, fusion: $("fusion").value, k: Number($("k").value) || 5 };
   if (capabilities.reranker) body.rerank = $("rerank").checked;
+  if (body.mode === "hybrid") body.adaptive = $("adaptive").checked;
   const filter = parseFilter($("filter").value);
   if (filter) body.filter = filter;
   return body;
@@ -249,7 +251,8 @@ async function search() {
     const res = await fetch("/search", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     if (!res.ok) throw new Error(await apiError(res));
     const data = await res.json();
-    renderHits(data.hits, `Results (${data.mode})`);
+    const route = data.route ? `, ${data.route.route} route: bm25 ×${data.route.weights.bm25}, dense ×${data.route.weights.dense}` : "";
+    renderHits(data.hits, `Results (${data.mode}${route})`);
     setStatus(`${data.hits.length} hit(s) in ${Math.round(performance.now() - t0)} ms`);
   } catch (e) {
     setStatus(`Search failed: ${e.message}`, true);
@@ -331,6 +334,7 @@ async function loadStats() {
       s.reranker ? `reranker ${s.reranker}` : "no reranker", s.answering ? "answers on" : "answers off (no API key)"];
     $("stats").textContent = parts.join(" · ");
     $("rerank").disabled = !s.reranker;
+    $("adaptive").checked = Boolean(s.retrieval && s.retrieval.adaptive);
     $("rerank").parentElement.title = s.reranker ? "" : "start the server with RAG_RERANKER=cross-encoder";
     $("ask-btn").disabled = !s.answering;
     if (!s.answering) $("ask-btn").title = "set ANTHROPIC_API_KEY on the server to enable answers";

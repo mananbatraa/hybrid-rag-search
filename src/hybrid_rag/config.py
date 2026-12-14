@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     """Per-retriever fusion weights (RRF and weighted fusion both use them). Raise
     ``dense_weight`` on corpora where lexical matches are mostly noise (see the SciFact
     multi-passage results in the README)."""
+    adaptive_fusion: bool = False
+    """Tilt fusion weights per query: identifier-heavy queries toward BM25, natural-language
+    queries toward dense (``hybrid_rag.retrieval.routing``). Requests can override it."""
+    adaptive_boost: float = Field(default=2.0, ge=1.0)
+    """Weight multiplier for the retriever a routed query favours."""
     rrf_k: int = Field(default=60, ge=0)
     candidate_k: int = Field(default=50, gt=0)
     default_k: int = Field(default=8, gt=0, le=100)

@@ -56,6 +56,8 @@ def test_health_and_stats(client: TestClient) -> None:
         "candidate_k": 50,
         "rerank": False,
         "rerank_top_n": 10,
+        "adaptive": False,
+        "adaptive_boost": 2.0,
     }
 
 
