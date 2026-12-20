@@ -153,12 +153,21 @@ def create_app(service: RagService | None = None) -> FastAPI:
     def ingest(body: IngestRequest, svc: Service) -> IngestResponse:
         try:
             result = svc.index.ingest(
-                Document(id=d.id, text=d.text, title=d.title, metadata=d.metadata) for d in body.documents
+                (Document(id=d.id, text=d.text, title=d.title, metadata=d.metadata) for d in body.documents),
+                force=body.force,
             )
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        svc.persist()
-        return IngestResponse(documents=result.documents, chunks=result.chunks, replaced=result.replaced)
+        if result.unchanged < result.documents:
+            svc.persist()
+        return IngestResponse(
+            documents=result.documents,
+            chunks=result.chunks,
+            replaced=result.replaced,
+            unchanged=result.unchanged,
+            embedded=result.embedded,
+            reused=result.reused,
+        )
 
     @app.get("/documents", response_model=DocumentList)
     def list_documents(

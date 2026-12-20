@@ -36,10 +36,19 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
 
     svc = build_service(with_llm=False)
     path = Path(args.path)
-    docs = load_jsonl(path) if path.suffix == ".jsonl" else load_directory(path)
-    result = svc.index.ingest(docs)
-    svc.persist()
-    print(f"ingested {result.documents} documents into {result.chunks} chunks ({result.replaced} replaced)")
+    docs = list(load_jsonl(path) if path.suffix == ".jsonl" else load_directory(path))
+    result = svc.index.ingest(docs, force=args.force)
+    removed = 0
+    if args.prune:  # make the index mirror the source: drop documents no longer in it
+        present = {d.id for d in docs}
+        removed = svc.index.delete([d for d in svc.index.document_ids() if d not in present])
+    if result.unchanged < result.documents or removed:
+        svc.persist()
+    print(
+        f"ingested {result.documents} documents ({result.unchanged} unchanged, {result.replaced} replaced"
+        + (f", {removed} removed" if args.prune else "")
+        + f"): {result.chunks} chunks, {result.embedded} embedded, {result.reused} vectors reused"
+    )
     return 0
 
 
@@ -241,6 +250,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("ingest", help="ingest a directory of .md/.txt files or a corpus.jsonl")
     s.add_argument("path")
+    s.add_argument("--force", action="store_true", help="re-embed every document, even unchanged ones")
+    s.add_argument("--prune", action="store_true", help="delete indexed documents that are not in PATH")
     s.set_defaults(func=_cmd_ingest)
 
     s = sub.add_parser("search", help="search the index")

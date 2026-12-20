@@ -22,12 +22,19 @@ class DocumentIn(BaseModel):
 
 class IngestRequest(BaseModel):
     documents: list[DocumentIn] = Field(min_length=1, max_length=1000)
+    force: bool = Field(
+        default=False,
+        description="re-chunk and re-embed every document, even ones whose content hash is unchanged",
+    )
 
 
 class IngestResponse(BaseModel):
-    documents: int
-    chunks: int
-    replaced: int
+    documents: int = Field(description="documents in the request")
+    chunks: int = Field(description="chunks written for changed documents")
+    replaced: int = Field(description="changed documents that were already indexed")
+    unchanged: int = Field(description="documents skipped: same content hash as the indexed copy")
+    embedded: int = Field(description="chunks sent to the embedding model")
+    reused: int = Field(description="chunks whose stored vector was reused (indexed text unchanged)")
 
 
 class DocumentOut(BaseModel):
