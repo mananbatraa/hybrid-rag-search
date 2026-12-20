@@ -12,7 +12,9 @@ analysis) that produces the tables below.
 Query-time **metadata filters** run inside both retrievers, answers can **stream over SSE**, and
 repeated searches hit an index-versioned **LRU cache**. BM25 top-k uses exact **MaxScore dynamic
 pruning** (10-14x faster on a 100k-document corpus, results bit-identical to exhaustive scoring), and
-**query-adaptive fusion** can tilt each query toward BM25 or dense from its surface form. A dependency-free **browser demo** at `/`
+**query-adaptive fusion** can tilt each query toward BM25 or dense from its surface form.
+Ingest is **incremental**: unchanged documents are skipped by content hash and an edited document
+re-embeds only the chunks whose text changed (the rest reuse their stored vectors). A dependency-free **browser demo** at `/`
 shows each hit's BM25 and dense ranks, and streams cited answers with clickable `[n]` markers.
 
 The BM25 index, chunkers, fusion, metrics and citation handling are implemented from scratch;
@@ -87,6 +89,10 @@ uv run hybrid-rag ingest data/handbook/docs
 uv run hybrid-rag search "what happens when a cached item expires and everyone misses at once"
 uv run hybrid-rag search "max.poll.interval.ms" --mode bm25
 
+# Re-running ingest is incremental: unchanged files are skipped, edited ones re-embed only
+# changed chunks. --prune also deletes indexed documents whose files are gone; --force re-embeds all.
+uv run hybrid-rag ingest data/handbook/docs --prune
+
 # Real embeddings and reranking (downloads ~100 MB of ONNX models on first use)
 export RAG_EMBEDDER=fastembed RAG_RERANKER=cross-encoder RAG_INDEX_DIR=var/index-bge
 uv run hybrid-rag ingest data/handbook/docs
@@ -140,7 +146,7 @@ Interactive docs at `/docs`. Every response carries a `Server-Timing` header.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/documents` | Ingest up to 1000 documents; re-ingesting an id replaces it |
+| `POST` | `/documents` | Ingest up to 1000 documents; re-ingesting an id replaces it, incrementally (see [Incremental ingest](#incremental-ingest); `force: true` re-embeds) |
 | `GET` | `/documents` | Indexed documents (`limit`/`offset`): title, chunk count, section refs, metadata |
 | `DELETE` | `/documents/{id}` | Remove a document from every index |
 | `POST` | `/search` | Ranked chunks; `mode` = `hybrid` / `bm25` / `dense`, `fusion` = `rrf` / `weighted`, `rerank`, `adaptive` (response then carries the query's `route` and weights) |
@@ -534,6 +540,27 @@ over the first synthetic pass, still 10x under exhaustive). On the 7-document ha
 there is nothing to prune and both paths take about 0.02 ms. CI reruns the benchmark on every push
 to main, on the synthetic corpus and on SciFact, and fails if any result differs.
 
+### Incremental ingest
+
+Embedding is the expensive part of indexing, so re-ingesting a corpus only pays for what changed.
+`scripts/bench_ingest.py` builds an index, re-ingests the corpus after each change below and
+checks the result against a from-scratch build of the same corpus (same chunks, same vectors;
+the script exits 1 otherwise). Handbook chapters (7 long Markdown documents, 148 chunks),
+hashing embedder, local run:
+
+| Scenario | docs skipped | chunks written | embedded | vectors reused | matches rebuild |
+|---|---|---|---|---|---|
+| Cold build | 0/7 | 148 | 148 | 0 | yes |
+| Re-ingest, nothing changed | 7/7 | 0 | 0 | 0 | yes |
+| 10% of documents edited (one sentence appended) | 6/7 | 17 | 1 | 16 | yes |
+| Metadata changed on every document | 0/7 | 148 | 0 | 148 | yes |
+| Forced full re-ingest (`--force`) | 0/7 | 148 | 148 | 0 | yes |
+
+An edit costs one embedding instead of the whole document's 17, and a metadata-only change (a new
+owner tag, say) costs none: vectors are reused and only the payloads that filters read are
+rewritten. CI reruns the benchmark with bge-small on every push to main and puts the wall times in
+the job summary.
+
 ## Design decisions
 
 - **RRF as the default fusion.** BM25 scores are unbounded and query dependent; cosine similarities
@@ -552,6 +579,18 @@ to main, on the synthetic corpus and on SciFact, and fails if any result differs
   contributions in the same order, so pruned scores equal exhaustive ones bit for bit. Hypothesis
   tests compare the two on random corpora, filters and k, and across interleaved adds and removes;
   two targeted tests fail if either kind of write stops invalidating the cached bounds.
+- **Incremental ingest keyed on content, not timestamps.** A document's fingerprint is a SHA-256
+  of its text, title, metadata and the chunker's settings (`markdown(size=160,overlap_sentences=1)`),
+  stored per document in the index manifest. A matching fingerprint skips the document without a
+  write, so the index generation does not move and search caches stay warm. A changed document is
+  re-chunked, and each new chunk whose indexed text (heading path + span) equals an old chunk's
+  reuses that vector through `VectorStore.get_vectors` (a numpy row, or a Qdrant `retrieve` with
+  vectors), since a vector depends only on the text embedded. Reuse is by text, not chunk id, so
+  inserting a section near the top, which shifts every later id, still re-embeds only the new
+  section. Changing the embedder already refuses to load the old index; changing chunk size
+  changes every fingerprint. A Hypothesis test checks that any edit sequence leaves the index equal
+  to a fresh build and never re-embeds text it already had. Indexes saved before fingerprints
+  existed load fine: their first re-ingest re-chunks every document but reuses every vector.
 - **The tokenizer keeps identifiers intact** (`max.poll.interval.ms`, `ERR_CONN_RESET`), which is
   exactly where lexical search beats embeddings.
 - **Chunks carry exact character offsets and a heading path.** Citations point at the real source
@@ -597,8 +636,8 @@ to main, on the synthetic corpus and on SciFact, and fails if any result differs
 ## Testing
 
 ```bash
-uv run pytest -q                       # 300 tests, offline (3 more need Qdrant or model downloads)
-uv run playwright install chromium     # once, for the demo page's browser tests (part of the 300)
+uv run pytest -q                       # 312 tests, offline (3 more need Qdrant or model downloads)
+uv run playwright install chromium     # once, for the demo page's browser tests (part of the 312)
 uv run ruff check src tests scripts && uv run ruff format --check src tests scripts
 uv run mypy                            # strict
 RAG_TEST_QDRANT_URL=http://localhost:6333 uv run pytest tests/test_vector_stores.py
@@ -627,6 +666,6 @@ src/hybrid_rag/
   embeddings.py  index.py  service.py  config.py  cli.py
 data/handbook/   labeled evaluation set (docs/, corpus.jsonl, queries.jsonl, qrels/)
 data/handbook-chapters/   same docs as 7 long chapters, judged per section
-scripts/         build_handbook_dataset.py, fetch_beir.sh, smoke_api.py, bench_bm25.py
+scripts/         build_handbook_dataset.py, fetch_beir.sh, smoke_api.py, bench_bm25.py, bench_ingest.py
 docs/            screenshots
 ```
