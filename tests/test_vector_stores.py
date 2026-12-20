@@ -53,6 +53,18 @@ def test_upsert_replaces_existing_id(store: VectorStore) -> None:
     assert store.search(_vecs(_basis(1))[0], 1)[0][1] == pytest.approx(1.0, abs=1e-5)
 
 
+def test_get_vectors(store: VectorStore) -> None:
+    vecs = _vecs(_basis(0), _basis(1, 0.2))
+    store.upsert(["a", "b"], ["d1", "d2"], vecs)
+    got = store.get_vectors(["b", "missing", "a", "b"])
+    assert set(got) == {"a", "b"}
+    np.testing.assert_allclose(got["a"], vecs[0], atol=1e-6)
+    np.testing.assert_allclose(got["b"], vecs[1], atol=1e-6)
+    assert got["a"].dtype == np.float32 and store.get_vectors([]) == {}
+    store.delete_documents(["d1"])
+    assert set(store.get_vectors(["a", "b"])) == {"b"}
+
+
 def test_delete_documents(store: VectorStore) -> None:
     store.upsert(["a", "b", "c"], ["d1", "d2", "d1"], _vecs(_basis(0), _basis(1), _basis(2)))
     store.delete_documents(["d1"])
@@ -116,6 +128,8 @@ def test_qdrant_server_roundtrip() -> None:
         )
         assert store.count() == 300
         assert store.search(_vecs(_basis(3))[0], 1)[0][0] == "c3"
+        got = store.get_vectors([f"c{i}" for i in range(300)])  # more ids than one retrieve batch
+        assert len(got) == 300 and float(np.dot(got["c3"], _vecs(_basis(3, 0.03))[0])) == pytest.approx(1.0, abs=1e-5)
         store.upsert(
             ["m0", "m1"],
             ["dm", "dm"],

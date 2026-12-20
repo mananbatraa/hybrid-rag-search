@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
+import numpy as np
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from qdrant_client import QdrantClient
 
-from hybrid_rag.embeddings import HashingEmbedder
+from hybrid_rag.embeddings import HashingEmbedder, Matrix
 from hybrid_rag.index import Index
 from hybrid_rag.ingest.chunking import MarkdownChunker
 from hybrid_rag.models import Document
+from hybrid_rag.retrieval.filters import MetadataFilter
 from hybrid_rag.store.qdrant import QdrantVectorStore
 
 
@@ -100,3 +105,154 @@ def test_index_with_qdrant_store(docs: list[Document]) -> None:
     assert idx.get(top) is not None and idx.get(top).doc_id == "bloom"  # type: ignore[union-attr]
     idx.delete(["bloom"])
     assert idx.vectors.count() == idx.chunk_count
+
+
+class CountingEmbedder(HashingEmbedder):
+    """Hashing embedder that records every text it embeds."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__(dim)
+        self.seen: list[str] = []
+
+    def embed_documents(self, texts: Sequence[str]) -> Matrix:
+        self.seen.extend(texts)
+        return super().embed_documents(texts)
+
+
+LONG = "# Guide\n\n## Install\n\nRun the installer.\n\n## Configure\n\nSet the port.\n\n## Run\n\nStart the server."
+
+
+def _counting_index(store: str = "memory") -> tuple[Index, CountingEmbedder]:
+    emb = CountingEmbedder(64)
+    vectors = QdrantVectorStore(QdrantClient(location=":memory:"), "c", emb.dim) if store == "qdrant" else None
+    return Index(MarkdownChunker(size=40), emb, vectors), emb
+
+
+def test_unchanged_document_is_skipped(index: Index, docs: list[Document]) -> None:
+    generation, chunks = index.generation, index.chunks()
+    result = index.ingest(docs)
+    assert (result.documents, result.unchanged, result.chunks, result.replaced, result.embedded) == (3, 3, 0, 0, 0)
+    assert index.generation == generation and index.chunks() == chunks
+
+
+def test_fingerprint_covers_title_metadata_and_chunker() -> None:
+    idx = Index(MarkdownChunker(size=40), HashingEmbedder(32))
+    base = Document("d", "Some text.", title="T", metadata={"team": "a", "year": 2026})
+    fp = idx.fingerprint(base)
+    assert fp == idx.fingerprint(Document("d", "Some text.", title="T", metadata={"year": 2026, "team": "a"}))
+    assert fp != idx.fingerprint(Document("d", "Some text!", title="T", metadata=base.metadata))
+    assert fp != idx.fingerprint(Document("d", "Some text.", title="U", metadata=base.metadata))
+    assert fp != idx.fingerprint(Document("d", "Some text.", title="T", metadata={"team": "b", "year": 2026}))
+    assert fp != Index(MarkdownChunker(size=41), HashingEmbedder(32)).fingerprint(base)
+
+
+@pytest.mark.parametrize("store", ["memory", "qdrant"])
+def test_edit_reembeds_only_changed_chunks(store: str) -> None:
+    idx, emb = _counting_index(store)
+    idx.ingest([Document("guide", LONG, title="Guide")])
+    assert len(emb.seen) == idx.chunk_count == 3
+    before = {c.indexed_text: idx.vectors.get_vectors([c.id])[c.id] for c in idx.chunks()}
+    emb.seen.clear()
+    edited = LONG.replace("Set the port.", "Set the port and the host.")
+    result = idx.ingest([Document("guide", edited, title="Guide")])
+    assert (result.replaced, result.chunks, result.embedded, result.reused) == (1, 3, 1, 2)
+    assert emb.seen == ["Guide > Configure\nSet the port and the host."]
+    # Reused vectors are the stored ones; the index matches a from-scratch build exactly.
+    fresh, _ = _counting_index()
+    fresh.ingest([Document("guide", edited, title="Guide")])
+    assert idx.chunks() == fresh.chunks()
+    for c in idx.chunks():
+        got = idx.vectors.get_vectors([c.id])[c.id]
+        np.testing.assert_allclose(got, fresh.vectors.get_vectors([c.id])[c.id], atol=1e-6)
+        if c.indexed_text in before:
+            np.testing.assert_allclose(got, before[c.indexed_text], atol=1e-6)
+    assert idx.vectors.count() == idx.chunk_count == len(idx.bm25)
+
+
+def test_metadata_change_rewrites_payloads_without_embedding() -> None:
+    idx, emb = _counting_index()
+    idx.ingest([Document("guide", LONG, title="Guide", metadata={"team": "a"})])
+    emb.seen.clear()
+    result = idx.ingest([Document("guide", LONG, title="Guide", metadata={"team": "b"})])
+    assert (result.unchanged, result.embedded, result.reused) == (0, 0, 3)
+    hits = idx.vectors.search(idx.embedder.embed_query("port"), 5, MetadataFilter.build(metadata={"team": "b"}))
+    assert len(hits) == 3 and all(c.metadata == {"team": "b"} for c in idx.chunks())
+
+
+def test_force_reembeds_everything() -> None:
+    idx, emb = _counting_index()
+    idx.ingest([Document("guide", LONG, title="Guide")])
+    emb.seen.clear()
+    result = idx.ingest([Document("guide", LONG, title="Guide")], force=True)
+    assert (result.unchanged, result.replaced, result.embedded, result.reused) == (0, 1, 3, 0)
+    assert idx.vectors.count() == idx.chunk_count == 3
+
+
+def test_mixed_batch_and_new_documents() -> None:
+    idx, emb = _counting_index()
+    idx.ingest([Document("a", "Alpha text."), Document("b", "Beta text.")])
+    emb.seen.clear()
+    result = idx.ingest([Document("a", "Alpha text."), Document("b", "Beta, changed."), Document("c", "Gamma.")])
+    assert (result.documents, result.unchanged, result.replaced, result.chunks) == (3, 1, 1, 2)
+    assert sorted(emb.seen) == ["Beta, changed.", "Gamma."]
+    assert idx.document_ids() == ["a", "b", "c"]
+
+
+def test_delete_forgets_fingerprint() -> None:
+    idx, emb = _counting_index()
+    doc = Document("guide", LONG, title="Guide")
+    idx.ingest([doc])
+    idx.delete(["guide"])
+    emb.seen.clear()
+    result = idx.ingest([doc])
+    assert result.unchanged == 0 and result.embedded == 3  # deleted vectors are gone, so nothing to reuse
+
+
+def test_fingerprints_persist_and_v1_manifest_loads(index: Index, docs: list[Document], tmp_path: Path) -> None:
+    index.save(tmp_path)
+    manifest = json.loads((tmp_path / "manifest.json").read_text())
+    assert manifest["version"] == 2 and set(manifest["fingerprints"]) == {"bloom", "outbox", "raft"}
+    fresh = Index(MarkdownChunker(size=40), HashingEmbedder(256))
+    fresh.load(tmp_path)
+    assert fresh.ingest(docs).unchanged == 3
+    # An index saved before fingerprints existed: documents count as changed once, but
+    # every chunk's text is the same, so all vectors are reused and nothing is embedded.
+    del manifest["fingerprints"]
+    manifest["version"] = 1
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+    old = Index(MarkdownChunker(size=40), HashingEmbedder(256))
+    old.load(tmp_path)
+    result = old.ingest(docs)
+    assert (result.unchanged, result.embedded, result.reused) == (0, 0, result.chunks)
+    assert old.ingest(docs).unchanged == 3
+
+
+@settings(max_examples=40, deadline=None)
+@given(
+    sections=st.lists(
+        st.sampled_from(["alpha beta", "gamma delta", "epsilon", "zeta eta theta"]), min_size=1, max_size=5
+    ),
+    edits=st.lists(
+        st.sampled_from(["alpha beta", "gamma delta", "epsilon", "iota kappa", "lambda"]), min_size=1, max_size=5
+    ),
+)
+def test_incremental_equals_rebuild(sections: list[str], edits: list[str]) -> None:
+    """Whatever the edit, an incrementally updated index equals one built from scratch."""
+
+    def doc(parts: list[str]) -> Document:
+        return Document("d", "\n\n".join(f"## S{i}\n\n{p} words here." for i, p in enumerate(parts)), title="D")
+
+    idx, emb = _counting_index()
+    idx.ingest([doc(sections)])
+    old_texts = {c.indexed_text for c in idx.chunks()}
+    emb.seen.clear()
+    idx.ingest([doc(edits)])
+    fresh, _ = _counting_index()
+    fresh.ingest([doc(edits)])
+    assert idx.chunks() == fresh.chunks()
+    assert not set(emb.seen) & old_texts  # never re-embeds text it already had
+    ids = [c.id for c in fresh.chunks()]
+    got, want = idx.vectors.get_vectors(ids), fresh.vectors.get_vectors(ids)
+    assert got.keys() == want.keys() and all(np.array_equal(got[i], want[i]) for i in ids)
+    q = "gamma delta words"
+    assert idx.bm25.search(q, 5) == fresh.bm25.search(q, 5)
