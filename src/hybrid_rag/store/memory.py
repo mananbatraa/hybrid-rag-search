@@ -75,6 +75,10 @@ class InMemoryVectorStore:
             self._matrix = self._matrix[keep]
             self._pos = {item_id: i for i, item_id in enumerate(self._ids)}
 
+    def get_vectors(self, ids: Sequence[str]) -> dict[str, Vector]:
+        with self._lock:
+            return {i: self._matrix[self._pos[i]].copy() for i in ids if i in self._pos}
+
     def search(self, query: Vector, k: int, flt: MetadataFilter | None = None) -> list[tuple[str, float]]:
         with self._lock:
             if k <= 0 or not self._ids:
