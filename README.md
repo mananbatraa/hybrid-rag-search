@@ -546,20 +546,21 @@ Embedding is the expensive part of indexing, so re-ingesting a corpus only pays 
 `scripts/bench_ingest.py` builds an index, re-ingests the corpus after each change below and
 checks the result against a from-scratch build of the same corpus (same chunks, same vectors;
 the script exits 1 otherwise). Handbook chapters (7 long Markdown documents, 148 chunks),
-hashing embedder, local run:
+bge-small on a CI runner:
 
-| Scenario | docs skipped | chunks written | embedded | vectors reused | matches rebuild |
-|---|---|---|---|---|---|
-| Cold build | 0/7 | 148 | 148 | 0 | yes |
-| Re-ingest, nothing changed | 7/7 | 0 | 0 | 0 | yes |
-| 10% of documents edited (one sentence appended) | 6/7 | 17 | 1 | 16 | yes |
-| Metadata changed on every document | 0/7 | 148 | 0 | 148 | yes |
-| Forced full re-ingest (`--force`) | 0/7 | 148 | 148 | 0 | yes |
+| Scenario | time (s) | docs skipped | chunks written | embedded | vectors reused | matches rebuild |
+|---|---|---|---|---|---|---|
+| Cold build | 4.12 | 0/7 | 148 | 148 | 0 | yes |
+| Re-ingest, nothing changed | 0.00 | 7/7 | 0 | 0 | 0 | yes |
+| 10% of documents edited (one sentence appended) | 0.02 | 6/7 | 17 | 1 | 16 | yes |
+| Metadata changed on every document | 0.01 | 0/7 | 148 | 0 | 148 | yes |
+| Forced full re-ingest (`--force`) | 4.16 | 0/7 | 148 | 148 | 0 | yes |
 
-An edit costs one embedding instead of the whole document's 17, and a metadata-only change (a new
-owner tag, say) costs none: vectors are reused and only the payloads that filters read are
-rewritten. CI reruns the benchmark with bge-small on every push to main and puts the wall times in
-the job summary.
+Editing one chapter costs one embedding instead of the whole re-ingest (0.02 s vs 4.1 s, about
+200x), and a metadata-only change (a new owner tag, say) embeds nothing: vectors are reused and
+only the payloads that filters read are rewritten. On the 35-document handbook, editing 4 documents
+takes 0.07 s (4 of 141 chunks embedded) against 4.2 s for a full rebuild. CI reruns the benchmark
+with bge-small on every push and puts the tables in the job summary.
 
 ## Design decisions
 

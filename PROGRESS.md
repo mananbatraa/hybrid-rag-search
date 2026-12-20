@@ -255,7 +255,7 @@ Done:
   server past one retrieve batch), API and CLI (prune), and a Hypothesis property: any edit leaves
   the index equal to a fresh build and never re-embeds known text.
 
-Results (hashing, handbook chapters): an edit to 1 of 7 documents embeds 1 chunk instead of 17;
+Results (bge-small, CI): an edit to 1 of 7 chapters embeds 1 chunk instead of 148 (0.02 s vs 4.1 s);
 metadata change on every document embeds 0 of 148.
 
 Test status: 312 passed, 3 skipped locally (Qdrant server test also passed against a local
