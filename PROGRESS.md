@@ -233,3 +233,33 @@ RRF on the handbook (0.929 -> 0.897). Default stays off; README explains when to
 Test status: 300 passed, 3 skipped locally (run in CI). ruff, ruff format, mypy --strict clean.
 
 Next ideas: per-route boosts (lexical-only for RRF); numpy/CSR exhaustive BM25 path.
+
+## Improvement run - Dec 20, 3:20 AM (Phoenix)
+
+Done:
+- Incremental ingest (`index.py`): per-document SHA-256 fingerprint of text, title, metadata and
+  the chunker's settings (`Chunker.signature`), stored in the manifest (version 2; version 1 still
+  loads). Unchanged documents are skipped without a write (generation unchanged, caches stay warm).
+  Changed documents re-chunk; chunks whose indexed text matches an old chunk of the same document
+  reuse its vector via the new `VectorStore.get_vectors` (numpy row / Qdrant `retrieve`). Chunking,
+  vector lookups and embedding run outside the index lock. `force` re-embeds everything.
+- `IngestResult` / `POST /documents` report `unchanged`, `embedded`, `reused`; request takes
+  `force`. CLI `ingest --force` and `--prune` (deletes indexed documents missing from the source);
+  persist is skipped when nothing changed.
+- `scripts/bench_ingest.py`: cold build, no-op re-ingest, 10% edited, metadata-only, forced; each
+  checked against a from-scratch build (exit 1 on difference). CI test job runs it with the hashing
+  embedder; eval job runs it with bge-small and adds the tables to the job summary.
+- Tests: fingerprint coverage, skip, edit re-embeds only the changed chunk (memory + Qdrant),
+  metadata-only change embeds nothing and filters see the new payload, force, mixed batches,
+  delete forgets the fingerprint, manifest v1 -> v2, `get_vectors` on both stores (and on a Qdrant
+  server past one retrieve batch), API and CLI (prune), and a Hypothesis property: any edit leaves
+  the index equal to a fresh build and never re-embeds known text.
+
+Results (bge-small, CI): an edit to 1 of 7 chapters embeds 1 chunk instead of 148 (0.02 s vs 4.1 s);
+metadata change on every document embeds 0 of 148.
+
+Test status: 312 passed, 3 skipped locally (Qdrant server test also passed against a local
+Qdrant 1.20.3). ruff, ruff format, mypy --strict clean.
+
+Next ideas: per-route adaptive boosts (lexical-only for RRF); numpy/CSR exhaustive BM25 path;
+reuse vectors across documents (renamed files) with a global text-hash map.

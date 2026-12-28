@@ -32,6 +32,26 @@ def test_ingest_directory_then_search(capsys: pytest.CaptureFixture[str]) -> Non
     assert "kafka-consumer-groups.md#" in out and "bm25#1" in out
 
 
+def test_reingest_skips_unchanged_and_prunes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    src = tmp_path / "docs"
+    src.mkdir()
+    (src / "a.md").write_text("# A\n\nAlpha is the first letter.\n")
+    (src / "b.md").write_text("# B\n\nBeta is the second letter.\n")
+    assert main(["ingest", str(src)]) == 0
+    assert "2 documents (0 unchanged, 0 replaced): 2 chunks, 2 embedded" in capsys.readouterr().out
+    assert main(["ingest", str(src)]) == 0  # loads the saved index: fingerprints persisted
+    assert "2 documents (2 unchanged, 0 replaced): 0 chunks, 0 embedded" in capsys.readouterr().out
+    (src / "b.md").unlink()
+    (src / "a.md").write_text("# A\n\nAlpha is the first letter.\n\n## More\n\nA new section.\n")
+    assert main(["ingest", str(src), "--prune"]) == 0
+    out = capsys.readouterr().out
+    assert "1 documents (0 unchanged, 1 replaced, 1 removed): 2 chunks, 1 embedded, 1 vectors reused" in out
+    assert main(["search", "Beta second letter", "--mode", "bm25"]) == 0
+    assert "b.md" not in capsys.readouterr().out
+    assert main(["ingest", str(src), "--force"]) == 0
+    assert "(0 unchanged, 1 replaced): 2 chunks, 2 embedded, 0 vectors reused" in capsys.readouterr().out
+
+
 def test_ingest_jsonl(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["ingest", str(HANDBOOK / "corpus.jsonl")]) == 0
     assert "ingested 35 documents" in capsys.readouterr().out

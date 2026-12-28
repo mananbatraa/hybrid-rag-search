@@ -25,6 +25,10 @@ class VectorStore(Protocol):
 
     def delete_documents(self, doc_ids: Sequence[str]) -> None: ...
 
+    def get_vectors(self, ids: Sequence[str]) -> dict[str, Vector]:
+        """Stored vectors for the ``ids`` that exist (missing ids are left out)."""
+        ...
+
     def search(self, query: Vector, k: int, flt: MetadataFilter | None = None) -> list[tuple[str, float]]:
         """Top-``k`` ``(chunk_id, cosine)`` pairs among rows matching ``flt``, best first."""
         ...

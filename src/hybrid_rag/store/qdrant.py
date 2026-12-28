@@ -12,6 +12,7 @@ import warnings
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+import numpy as np
 from qdrant_client import QdrantClient
 from qdrant_client.http import models as qm
 
@@ -114,6 +115,20 @@ class QdrantVectorStore:
             return
         flt = qm.Filter(must=[qm.FieldCondition(key="doc_id", match=qm.MatchAny(any=list(doc_ids)))])
         self.client.delete(self.collection, points_selector=qm.FilterSelector(filter=flt), wait=True)
+
+    def get_vectors(self, ids: Sequence[str]) -> dict[str, Vector]:
+        out: dict[str, Vector] = {}
+        unique = list(dict.fromkeys(ids))
+        for start in range(0, len(unique), self.batch_size):
+            batch = unique[start : start + self.batch_size]
+            points = self.client.retrieve(
+                self.collection, ids=[point_id(c) for c in batch], with_payload=["chunk_id"], with_vectors=True
+            )
+            for p in points:
+                vec = p.vector
+                if isinstance(vec, list) and (p.payload or {}).get("chunk_id") is not None:
+                    out[str((p.payload or {})["chunk_id"])] = np.asarray(vec, dtype=np.float32)
+        return out
 
     def search(self, query: Vector, k: int, flt: MetadataFilter | None = None) -> list[tuple[str, float]]:
         if k <= 0:

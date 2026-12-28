@@ -94,10 +94,25 @@ def test_both_weights_zero_is_rejected() -> None:
 
 def test_ingest_persists_and_replaces(client: TestClient, service: RagService) -> None:
     r = client.post("/documents", json={"documents": [{"id": "raft", "text": "Raft uses terms."}]})
-    assert r.json() == {"documents": 1, "chunks": 1, "replaced": 1}
+    assert r.json() == {"documents": 1, "chunks": 1, "replaced": 1, "unchanged": 0, "embedded": 1, "reused": 0}
     assert (service.settings.index_dir / "chunks.jsonl").exists()
     reloaded = build_service(service.settings, with_llm=False)
     assert reloaded.index.document_count == 2
+
+
+def test_ingest_is_incremental_and_force_reembeds(client: TestClient, service: RagService) -> None:
+    doc = {"id": "notes", "text": "# Notes\n\n## A\n\nAlpha section.\n\n## B\n\nBeta section.", "title": "Notes"}
+    first = client.post("/documents", json={"documents": [doc]}).json()
+    assert first["embedded"] == first["chunks"] == 2
+    generation = service.index.generation
+    again = client.post("/documents", json={"documents": [doc]}).json()
+    assert again == {"documents": 1, "chunks": 0, "replaced": 0, "unchanged": 1, "embedded": 0, "reused": 0}
+    assert service.index.generation == generation  # nothing written: caches stay valid
+    edited = {**doc, "text": doc["text"].replace("Beta section.", "Beta section, revised.")}
+    r = client.post("/documents", json={"documents": [edited]}).json()
+    assert (r["replaced"], r["embedded"], r["reused"]) == (1, 1, 1)
+    forced = client.post("/documents", json={"documents": [edited], "force": True}).json()
+    assert (forced["unchanged"], forced["embedded"], forced["reused"]) == (0, 2, 0)
 
 
 def test_ingest_validation(client: TestClient) -> None:

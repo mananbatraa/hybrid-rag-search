@@ -57,6 +57,11 @@ class Chunker(ABC):
 
     name: str = "base"
 
+    @property
+    def signature(self) -> str:
+        """Name plus every setting that changes the output; incremental ingest keys on it."""
+        return self.name
+
     def chunk(self, doc: Document) -> list[Chunk]:
         chunks: list[Chunk] = []
         title_ctx = doc.title.strip()
@@ -97,6 +102,10 @@ class FixedWindowChunker(Chunker):
         self.size = size
         self.overlap = overlap
 
+    @property
+    def signature(self) -> str:
+        return f"{self.name}(size={self.size},overlap={self.overlap})"
+
     def spans(self, text: str, title: str) -> list[Span]:
         return self._windows(_word_spans(text))
 
@@ -126,6 +135,10 @@ class SentenceChunker(Chunker):
         self.size = size
         self.overlap_sentences = overlap_sentences
         self._fallback = FixedWindowChunker(size, min(size // 5, size - 1))
+
+    @property
+    def signature(self) -> str:
+        return f"{self.name}(size={self.size},overlap_sentences={self.overlap_sentences})"
 
     def spans(self, text: str, title: str) -> list[Span]:
         return self.spans_in(text, 0, len(text))
@@ -182,6 +195,10 @@ class MarkdownChunker(Chunker):
     def __init__(self, size: int = 200, overlap_sentences: int = 1) -> None:
         self.size = size
         self._sentences = SentenceChunker(size, overlap_sentences)
+
+    @property
+    def signature(self) -> str:
+        return f"{self.name}(size={self.size},overlap_sentences={self._sentences.overlap_sentences})"
 
     def spans(self, text: str, title: str) -> list[Span]:
         headings = markdown_headings(text)
