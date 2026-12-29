@@ -69,12 +69,14 @@ def main() -> int:
     idx = new_index()
     edited = edit(docs, args.edit_fraction)
     retagged = [replace(d, metadata={**d.metadata, "owner": "platform"}) for d in edited]
+    renamed = [replace(d, id=f"moved/{d.id}") for d in retagged]
     scenarios: list[tuple[str, list[Document], bool]] = [
         ("Cold build", docs, False),
         ("Re-ingest, nothing changed", docs, False),
         (f"{args.edit_fraction:.0%} of documents edited (one sentence appended)", edited, False),
         ("Metadata changed on every document", retagged, False),
-        ("Forced full re-ingest (`--force`)", retagged, True),
+        ("Every document renamed (new id, same text)", renamed, False),
+        ("Forced full re-ingest (`--force`)", renamed, True),
     ]
     print(f"{args.corpus.parent.name}: {len(docs)} documents, embedder {embedder.name}\n")
     print("| Scenario | time (s) | docs skipped | chunks written | embedded | vectors reused | matches rebuild |")
@@ -83,6 +85,7 @@ def main() -> int:
     for name, corpus, force in scenarios:
         start = time.perf_counter()
         r: IngestResult = idx.ingest(corpus, force=force)
+        idx.delete(sorted(set(idx.document_ids()) - {d.id for d in corpus}))  # what `ingest --prune` does
         elapsed = time.perf_counter() - start
         rebuilt = new_index()
         rebuilt.ingest(corpus)

@@ -263,3 +263,24 @@ Qdrant 1.20.3). ruff, ruff format, mypy --strict clean.
 
 Next ideas: per-route adaptive boosts (lexical-only for RRF); numpy/CSR exhaustive BM25 path;
 reuse vectors across documents (renamed files) with a global text-hash map.
+
+## Improvement run - Dec 29, 6:40 AM (Phoenix)
+
+Done:
+- Fixed wrong-vector reuse: incremental ingest fetched the vector to reuse by chunk id, so after a
+  concurrent write, or a crash between the Qdrant write and the save, a chunk could keep another
+  text's vector for good. Vectors now carry a `text_hash` (model + text) and are found by it
+  (`VectorStore.find_vectors`); reuse therefore also works across documents (renamed files).
+- Fixed repair by re-ingest: load warned "re-ingest to repair", but matching fingerprints made the
+  re-ingest skip the document. Load now audits hashes; damaged documents are never skipped.
+- `hybrid-rag repair [--check]` rebuilds vectors from stored chunks; `/stats` `damaged_documents`.
+- Atomic saves: per-save file names, `manifest.json` (version 3) replaced last, old files cleaned
+  up. Versions 1 and 2 still load; the next save upgrades them.
+- `bench_ingest.py`: rename scenario. New tests in `tests/test_consistency.py` (race, crash before
+  save, crash at each fsync, wiped store, old layouts, CLI).
+
+Test status: 336 passed, 3 skipped locally (Qdrant server test also passed against a local
+Qdrant 1.20.3). ruff, ruff format, mypy --strict clean.
+
+Next ideas: per-route adaptive boosts (lexical-only for RRF); numpy/CSR exhaustive BM25 path;
+`repair` over HTTP for deployments without shell access.

@@ -14,7 +14,8 @@ repeated searches hit an index-versioned **LRU cache**. BM25 top-k uses exact **
 pruning** (10-14x faster on a 100k-document corpus, results bit-identical to exhaustive scoring), and
 **query-adaptive fusion** can tilt each query toward BM25 or dense from its surface form.
 Ingest is **incremental**: unchanged documents are skipped by content hash and an edited document
-re-embeds only the chunks whose text changed (the rest reuse their stored vectors). A dependency-free **browser demo** at `/`
+re-embeds only the chunks whose text changed (the rest reuse their stored vectors). Index saves are
+**crash-safe**, and vectors that do not match their text are detected on load and repaired. A dependency-free **browser demo** at `/`
 shows each hit's BM25 and dense ranks, and streams cited answers with clickable `[n]` markers.
 
 The BM25 index, chunkers, fusion, metrics and citation handling are implemented from scratch;
@@ -93,6 +94,10 @@ uv run hybrid-rag search "max.poll.interval.ms" --mode bm25
 # changed chunks. --prune also deletes indexed documents whose files are gone; --force re-embeds all.
 uv run hybrid-rag ingest data/handbook/docs --prune
 
+# Check every vector against its chunk's text, and rebuild bad ones from the stored chunks
+uv run hybrid-rag repair --check      # exit code 1 if any document is damaged
+uv run hybrid-rag repair
+
 # Real embeddings and reranking (downloads ~100 MB of ONNX models on first use)
 export RAG_EMBEDDER=fastembed RAG_RERANKER=cross-encoder RAG_INDEX_DIR=var/index-bge
 uv run hybrid-rag ingest data/handbook/docs
@@ -152,7 +157,7 @@ Interactive docs at `/docs`. Every response carries a `Server-Timing` header.
 | `POST` | `/search` | Ranked chunks; `mode` = `hybrid` / `bm25` / `dense`, `fusion` = `rrf` / `weighted`, `rerank`, `adaptive` (response then carries the query's `route` and weights) |
 | `POST` | `/answer` | Claude answer with citations (503 without credentials, 422 on refusal) |
 | `POST` | `/answer/stream` | The same answer as Server-Sent Events: `sources`, `delta`..., then `done` or `error` |
-| `GET` | `/stats` | Document, chunk, vector and vocabulary counts, active models, cache hit/miss counts, retrieval defaults (fusion, weights, depths) |
+| `GET` | `/stats` | Document, chunk, vector and vocabulary counts, documents with damaged vectors, active models, cache hit/miss counts, retrieval defaults (fusion, weights, depths) |
 
 `/search`, `/answer` and `/answer/stream` accept an optional `filter`:
 
@@ -560,7 +565,8 @@ Editing one chapter costs one embedding instead of the whole re-ingest (0.02 s v
 200x), and a metadata-only change (a new owner tag, say) embeds nothing: vectors are reused and
 only the payloads that filters read are rewritten. On the 35-document handbook, editing 4 documents
 takes 0.07 s (4 of 141 chunks embedded) against 4.2 s for a full rebuild. CI reruns the benchmark
-with bge-small on every push and puts the tables in the job summary.
+with bge-small on every push and puts the tables in the job summary. The benchmark also renames
+every document (new ids, same text), which reuses all 148 vectors and embeds nothing.
 
 ## Design decisions
 
@@ -584,14 +590,27 @@ with bge-small on every push and puts the tables in the job summary.
   of its text, title, metadata and the chunker's settings (`markdown(size=160,overlap_sentences=1)`),
   stored per document in the index manifest. A matching fingerprint skips the document without a
   write, so the index generation does not move and search caches stay warm. A changed document is
-  re-chunked, and each new chunk whose indexed text (heading path + span) equals an old chunk's
-  reuses that vector through `VectorStore.get_vectors` (a numpy row, or a Qdrant `retrieve` with
-  vectors), since a vector depends only on the text embedded. Reuse is by text, not chunk id, so
-  inserting a section near the top, which shifts every later id, still re-embeds only the new
-  section. Changing the embedder already refuses to load the old index; changing chunk size
+  re-chunked, and each new chunk whose indexed text (heading path + span) already has a vector
+  reuses it. Inserting a section near the top, which shifts every later chunk id, still re-embeds
+  only the new section, and a renamed file embeds nothing. Changing the embedder already refuses to load the old index; changing chunk size
   changes every fingerprint. A Hypothesis test checks that any edit sequence leaves the index equal
   to a fresh build and never re-embeds text it already had. Indexes saved before fingerprints
-  existed load fine: their first re-ingest re-chunks every document but reuses every vector.
+  existed load fine: their first re-ingest re-chunks every document.
+- **Vectors are looked up by what they embed, never by chunk id.** Each vector is stored with a hash
+  of the embedding model and the exact text (`text_hash`: a Qdrant payload field with a keyword
+  index, or an array next to the numpy matrix), and `VectorStore.find_vectors` finds it by that
+  hash. A chunk id is only a position (`guide#2`), so another writer, or a crash after Qdrant was
+  written but before the index was saved, can leave a different text's vector under it. Looking up
+  by id would then attach that wrong vector to the new chunk and nothing would ever notice; a hash
+  hit is always the right vector. Vectors stored before hashes existed are kept, but not reused.
+- **One commit point per save, checked on load.** A save writes its data files under new names,
+  fsyncs them, then atomically replaces `manifest.json`, which names them. Tests kill the save at
+  every fsync before that point and the previous snapshot always loads intact. Qdrant is written
+  separately, so on load every chunk's stored hash is compared with its text (ids and hashes only,
+  no vectors). Damaged documents are logged, counted in `/stats` and never skipped as unchanged on
+  re-ingest; `hybrid-rag repair` rewrites them from the stored chunks, embedding only text that
+  no stored vector covers. Vectors of documents the index does not know are reported, not deleted,
+  since a collection may be shared.
 - **The tokenizer keeps identifiers intact** (`max.poll.interval.ms`, `ERR_CONN_RESET`), which is
   exactly where lexical search beats embeddings.
 - **Chunks carry exact character offsets and a heading path.** Citations point at the real source
@@ -637,8 +656,8 @@ with bge-small on every push and puts the tables in the job summary.
 ## Testing
 
 ```bash
-uv run pytest -q                       # 312 tests, offline (3 more need Qdrant or model downloads)
-uv run playwright install chromium     # once, for the demo page's browser tests (part of the 312)
+uv run pytest -q                       # 336 tests, offline (3 more need Qdrant or model downloads)
+uv run playwright install chromium     # once, for the demo page's browser tests (part of the 336)
 uv run ruff check src tests scripts && uv run ruff format --check src tests scripts
 uv run mypy                            # strict
 RAG_TEST_QDRANT_URL=http://localhost:6333 uv run pytest tests/test_vector_stores.py
@@ -658,7 +677,7 @@ survives an API restart.
 src/hybrid_rag/
   ingest/        chunking.py (fixed / sentence / markdown), loaders.py (+ front matter)
   retrieval/     bm25.py (+ MaxScore top-k), fusion.py (RRF, weighted), routing.py (adaptive weights), rerank.py, filters.py, hybrid.py (+ search cache)
-  store/         memory.py (numpy), qdrant.py
+  store/         memory.py (numpy), qdrant.py, files.py (durable writes)
   generation/    llm.py (Claude, streaming), answer.py (prompt, citation parsing, answer events)
   eval/          metrics.py, dataset.py (BEIR), passages.py (section-level qrels),
                  retrieval.py (+ per-query comparison), latency.py (cache), faithfulness.py
