@@ -46,6 +46,7 @@ def test_health_and_stats(client: TestClient) -> None:
     assert client.get("/healthz").json() == {"status": "ok"}
     stats = client.get("/stats").json()
     assert stats["documents"] == 2 and stats["chunks"] == stats["vectors"] == 2
+    assert stats["damaged_documents"] == 0
     assert stats["embedder"] == "hashing-512" and stats["chunker"] == "markdown"
     assert stats["reranker"] is None and stats["answering"] is False
     assert stats["retrieval"] == {
@@ -95,7 +96,7 @@ def test_both_weights_zero_is_rejected() -> None:
 def test_ingest_persists_and_replaces(client: TestClient, service: RagService) -> None:
     r = client.post("/documents", json={"documents": [{"id": "raft", "text": "Raft uses terms."}]})
     assert r.json() == {"documents": 1, "chunks": 1, "replaced": 1, "unchanged": 0, "embedded": 1, "reused": 0}
-    assert (service.settings.index_dir / "chunks.jsonl").exists()
+    assert len(list(service.settings.index_dir.glob("chunks-*.jsonl"))) == 1
     reloaded = build_service(service.settings, with_llm=False)
     assert reloaded.index.document_count == 2
 

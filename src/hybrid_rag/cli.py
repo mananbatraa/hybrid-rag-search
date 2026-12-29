@@ -1,4 +1,4 @@
-"""Command line interface: ``hybrid-rag {ingest,search,ask,eval,serve}``."""
+"""Command line interface: ``hybrid-rag {ingest,repair,search,ask,eval,serve}``."""
 
 from __future__ import annotations
 
@@ -50,6 +50,30 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
         + f"): {result.chunks} chunks, {result.embedded} embedded, {result.reused} vectors reused"
     )
     return 0
+
+
+def _cmd_repair(args: argparse.Namespace) -> int:
+    from hybrid_rag.service import build_service
+
+    svc = build_service(with_llm=False)
+    if args.check:
+        report = svc.index.audit()
+        print(f"{len(report.damaged)} of {svc.index.document_count} documents damaged")
+        for doc_id in report.damaged:
+            print(f"  {doc_id}")
+        unknown = report.unknown_vectors
+    else:
+        result = svc.index.repair()
+        if result.documents:
+            svc.persist()
+        print(
+            f"repaired {result.documents} of {svc.index.document_count} documents: "
+            f"{result.embedded} chunks embedded, {result.reused} vectors reused"
+        )
+        unknown = result.unknown_vectors
+    if unknown:
+        print(f"{unknown} vectors belong to documents not in this index (left alone)")
+    return 1 if args.check and report.damaged else 0
 
 
 def _cmd_search(args: argparse.Namespace) -> int:
@@ -253,6 +277,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--force", action="store_true", help="re-embed every document, even unchanged ones")
     s.add_argument("--prune", action="store_true", help="delete indexed documents that are not in PATH")
     s.set_defaults(func=_cmd_ingest)
+
+    s = sub.add_parser("repair", help="rebuild missing or out-of-date vectors from the stored chunks")
+    s.add_argument("--check", action="store_true", help="only list damaged documents; exit 1 if there are any")
+    s.set_defaults(func=_cmd_repair)
 
     s = sub.add_parser("search", help="search the index")
     s.add_argument("query")

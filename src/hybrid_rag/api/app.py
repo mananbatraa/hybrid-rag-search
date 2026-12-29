@@ -128,6 +128,7 @@ def create_app(service: RagService | None = None) -> FastAPI:
             documents=svc.index.document_count,
             chunks=svc.index.chunk_count,
             vectors=svc.index.vectors.count(),
+            damaged_documents=len(svc.index.damaged_documents),
             vocabulary=svc.index.bm25.vocabulary_size,
             embedder=svc.index.embedder.name,
             chunker=svc.index.chunker.name,

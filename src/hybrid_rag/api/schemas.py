@@ -257,6 +257,8 @@ class StatsResponse(BaseModel):
     documents: int
     chunks: int
     vectors: int
+    damaged_documents: int = 0
+    """Documents whose vectors failed the check on load (``hybrid-rag repair`` rewrites them)."""
     vocabulary: int
     embedder: str
     chunker: str

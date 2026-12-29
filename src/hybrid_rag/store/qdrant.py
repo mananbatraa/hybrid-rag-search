@@ -1,7 +1,7 @@
 """Qdrant-backed vector store (HNSW, cosine). Works against a server or ``:memory:``.
 
-Each point's payload holds ``chunk_id``, ``doc_id`` and the document metadata under
-``metadata``; :class:`MetadataFilter` is translated to a native Qdrant filter so
+Each point's payload holds ``chunk_id``, ``doc_id``, ``text_hash`` (which text the vector
+embeds) and the document metadata under ``metadata``; :class:`MetadataFilter` is translated to a native Qdrant filter so
 filtering happens inside the HNSW search (filterable HNSW), not after it.
 """
 
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import uuid
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -18,6 +18,7 @@ from qdrant_client.http import models as qm
 
 from hybrid_rag.embeddings import Matrix, Vector
 from hybrid_rag.retrieval.filters import MetadataFilter
+from hybrid_rag.store.base import StoredRow
 
 _NAMESPACE = uuid.UUID("6f1c3a52-4d0b-4b8e-9a77-1c2f0e9d8b31")
 
@@ -73,15 +74,17 @@ class QdrantVectorStore:
                     f"collection {self.collection!r} has dim {size}, embedder has {self.dim}; "
                     "use another collection or re-create it"
                 )
-            return
-        self.client.create_collection(
-            self.collection,
-            vectors_config=qm.VectorParams(size=self.dim, distance=qm.Distance.COSINE),
-        )
-        # Speeds up delete-by-document on a server; local mode warns that it is a no-op.
+        else:
+            self.client.create_collection(
+                self.collection,
+                vectors_config=qm.VectorParams(size=self.dim, distance=qm.Distance.COSINE),
+            )
+        # Speeds up delete-by-document and lookup-by-text on a server. Idempotent, and run for
+        # existing collections too, which may predate an index. Local mode warns it is a no-op.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
-            self.client.create_payload_index(self.collection, "doc_id", qm.PayloadSchemaType.KEYWORD)
+            for key in ("doc_id", "text_hash"):
+                self.client.create_payload_index(self.collection, key, qm.PayloadSchemaType.KEYWORD)
 
     def count(self) -> int:
         return int(self.client.count(self.collection, exact=True).count)
@@ -92,20 +95,27 @@ class QdrantVectorStore:
         doc_ids: Sequence[str],
         vectors: Matrix,
         metadata: Sequence[Mapping[str, Any]] | None = None,
+        text_hashes: Sequence[str] | None = None,
     ) -> None:
         metas: Sequence[Mapping[str, Any]] = metadata if metadata is not None else [{}] * len(ids)
-        if not len(ids) == len(doc_ids) == len(vectors) == len(metas):
-            raise ValueError("ids, doc_ids, vectors and metadata must have the same length")
+        hashes = text_hashes if text_hashes is not None else [""] * len(ids)
+        if not len(ids) == len(doc_ids) == len(vectors) == len(metas) == len(hashes):
+            raise ValueError("ids, doc_ids, vectors, metadata and text_hashes must have the same length")
         for start in range(0, len(ids), self.batch_size):
             end = start + self.batch_size
             points = [
                 qm.PointStruct(
                     id=point_id(cid),
                     vector=vec.tolist(),
-                    payload={"chunk_id": cid, "doc_id": did, "metadata": dict(meta)},
+                    payload={"chunk_id": cid, "doc_id": did, "text_hash": text_hash, "metadata": dict(meta)},
                 )
-                for cid, did, vec, meta in zip(
-                    ids[start:end], doc_ids[start:end], vectors[start:end], metas[start:end], strict=True
+                for cid, did, vec, meta, text_hash in zip(
+                    ids[start:end],
+                    doc_ids[start:end],
+                    vectors[start:end],
+                    metas[start:end],
+                    hashes[start:end],
+                    strict=True,
                 )
             ]
             self.client.upsert(self.collection, points=points, wait=True)
@@ -129,6 +139,49 @@ class QdrantVectorStore:
                 if isinstance(vec, list) and (p.payload or {}).get("chunk_id") is not None:
                     out[str((p.payload or {})["chunk_id"])] = np.asarray(vec, dtype=np.float32)
         return out
+
+    def find_vectors(self, text_hashes: Collection[str]) -> dict[str, Vector]:
+        out: dict[str, Vector] = {}
+        unique = sorted(set(text_hashes) - {""})
+        for start in range(0, len(unique), self.batch_size):
+            batch = set(unique[start : start + self.batch_size])
+            flt = qm.Filter(must=[qm.FieldCondition(key="text_hash", match=qm.MatchAny(any=sorted(batch)))])
+            offset: Any = None
+            while True:  # several chunks can share one text, so a batch may span pages
+                points, offset = self.client.scroll(
+                    self.collection,
+                    scroll_filter=flt,
+                    limit=self.batch_size,
+                    offset=offset,
+                    with_payload=["text_hash"],
+                    with_vectors=True,
+                )
+                for p in points:
+                    if isinstance(p.vector, list):
+                        out[str((p.payload or {})["text_hash"])] = np.asarray(p.vector, dtype=np.float32)
+                if offset is None or batch <= out.keys():
+                    break
+        return out
+
+    def rows(self) -> dict[str, StoredRow]:
+        out: dict[str, StoredRow] = {}
+        offset: Any = None
+        while True:
+            points, offset = self.client.scroll(
+                self.collection,
+                limit=5000,
+                offset=offset,
+                with_payload=["chunk_id", "doc_id", "text_hash"],
+                with_vectors=False,
+            )
+            for p in points:
+                payload = p.payload or {}
+                if "chunk_id" in payload:
+                    out[str(payload["chunk_id"])] = StoredRow(
+                        str(payload.get("doc_id", "")), str(payload.get("text_hash") or "")
+                    )
+            if offset is None:
+                return out
 
     def search(self, query: Vector, k: int, flt: MetadataFilter | None = None) -> list[tuple[str, float]]:
         if k <= 0:

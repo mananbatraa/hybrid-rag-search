@@ -211,7 +211,7 @@ def test_delete_forgets_fingerprint() -> None:
 def test_fingerprints_persist_and_v1_manifest_loads(index: Index, docs: list[Document], tmp_path: Path) -> None:
     index.save(tmp_path)
     manifest = json.loads((tmp_path / "manifest.json").read_text())
-    assert manifest["version"] == 2 and set(manifest["fingerprints"]) == {"bloom", "outbox", "raft"}
+    assert manifest["version"] == 3 and set(manifest["fingerprints"]) == {"bloom", "outbox", "raft"}
     fresh = Index(MarkdownChunker(size=40), HashingEmbedder(256))
     fresh.load(tmp_path)
     assert fresh.ingest(docs).unchanged == 3

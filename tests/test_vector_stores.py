@@ -65,6 +65,31 @@ def test_get_vectors(store: VectorStore) -> None:
     assert set(store.get_vectors(["a", "b"])) == {"b"}
 
 
+def test_find_vectors_by_text_hash(store: VectorStore) -> None:
+    vecs = _vecs(_basis(0), _basis(1), _basis(1), _basis(2))
+    store.upsert(["a", "b", "c", "old"], ["d1", "d1", "d2", "d3"], vecs, None, ["ha", "hb", "hb", ""])
+    got = store.find_vectors(["ha", "hb", "missing", ""])  # "" marks rows without a hash: never matches
+    assert set(got) == {"ha", "hb"}
+    np.testing.assert_allclose(got["hb"], vecs[1], atol=1e-6)
+    assert store.find_vectors([]) == {}
+    # Rewriting a chunk id with other text moves the hash along with the vector.
+    store.upsert(["a"], ["d1"], _vecs(_basis(5)), None, ["ha2"])
+    assert set(store.find_vectors(["ha", "ha2"])) == {"ha2"}
+    assert store.rows() == {"a": ("d1", "ha2"), "b": ("d1", "hb"), "c": ("d2", "hb"), "old": ("d3", "")}
+    store.delete_documents(["d1"])
+    assert set(store.find_vectors(["ha2", "hb"])) == {"hb"} and set(store.rows()) == {"c", "old"}
+
+
+def test_find_vectors_pages_past_repeated_text() -> None:
+    client = QdrantClient(location=":memory:")
+    store = QdrantVectorStore(client, "c", DIM, batch_size=2)
+    ids = [f"c{i}" for i in range(9)]
+    hashes = ["same"] * 7 + ["x", "y"]
+    store.upsert(ids, ["d"] * 9, _vecs(*[_basis(0)] * 7, _basis(1), _basis(2)), None, hashes)
+    assert set(store.find_vectors(["same", "x"])) == {"same", "x"}
+    assert set(store.find_vectors(["same", "y"])) == {"same", "y"}
+
+
 def test_delete_documents(store: VectorStore) -> None:
     store.upsert(["a", "b", "c"], ["d1", "d2", "d1"], _vecs(_basis(0), _basis(1), _basis(2)))
     store.delete_documents(["d1"])
@@ -138,7 +163,11 @@ def test_qdrant_server_roundtrip() -> None:
         )
         hits = store.search(_vecs(_basis(3))[0], 5, MetadataFilter.build(None, {"year": {"gte": 2022}}))
         assert [c for c, _ in hits] == ["m1"]
-        store.delete_documents(["d", "dm"])
+        hashes = [f"h{i % 150}" for i in range(600)]  # each text four times, several pages
+        store.upsert([f"t{i}" for i in range(600)], ["dt"] * 600, _vecs(*[_basis(1)] * 600), None, hashes)
+        assert store.find_vectors([*hashes, "nope"]).keys() == set(hashes)
+        assert len(store.rows()) == 902 and store.rows()["t151"] == ("dt", "h1")
+        store.delete_documents(["d", "dm", "dt"])
         assert store.count() == 0
     finally:
         store.client.delete_collection(collection)
