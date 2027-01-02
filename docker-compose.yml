@@ -28,6 +28,8 @@ services:
       RAG_RERANKER: ${RAG_RERANKER:-none}
       RAG_QDRANT_COLLECTION: ${RAG_QDRANT_COLLECTION:-chunks}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # Path inside the container, e.g. /data/keys.json (see "Access control" in the README).
+      RAG_API_KEYS_FILE: ${RAG_API_KEYS_FILE:-}
     volumes: [api-data:/data]
 
 volumes:

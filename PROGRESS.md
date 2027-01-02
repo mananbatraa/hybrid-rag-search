@@ -284,3 +284,21 @@ Qdrant 1.20.3). ruff, ruff format, mypy --strict clean.
 
 Next ideas: per-route adaptive boosts (lexical-only for RRF); numpy/CSR exhaustive BM25 path;
 `repair` over HTTP for deployments without shell access.
+
+## Improvement run - Jan 2, 6:40 AM (Phoenix)
+
+Done:
+- API keys (`api/auth.py`, `RAG_API_KEYS_FILE`): every data route needs a bearer key once the file is
+  set; `writer` keys may ingest and delete, `reader` keys may only read. Only SHA-256 hashes are stored;
+  `hybrid-rag create-key` prints a key once. Without a file the API stays open and logs a warning.
+- A reader key can carry a document filter, AND-ed with the request filter (`filters.combine`) before
+  retrieval. It also limits `GET /documents`, and `/stats` hides whole-index numbers.
+- Fixed a stale-metadata leak: a hit is re-checked against the chunk returned, since the vector store
+  can still hold a document's old metadata.
+- Demo page asks for a key on 401. Compose passes `RAG_API_KEYS_FILE`; CI's docker job repeats the smoke
+  test with keys on, including a key limited to one document.
+
+Test status: 383 passed, 3 skipped locally (run in CI). ruff, ruff format, mypy --strict clean.
+
+Next ideas: reload the key file without a restart; per-key rate limits; per-route adaptive boosts
+(lexical-only for RRF); `repair` over HTTP.

@@ -1,11 +1,15 @@
 """End-to-end smoke test against a running API: ingest the handbook, search, delete.
 
 Usage: ``uv run python scripts/smoke_api.py [base_url]``
+
+Set ``RAG_API_KEY`` to a writer key when the server requires keys, and ``RAG_SCOPED_KEY`` to a
+reader key limited to ``doc_id=bloom-filters`` to also check that a scoped key cannot leave its scope.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -28,8 +32,31 @@ def wait_ready(client: httpx.Client, timeout: float = 90.0) -> None:
         time.sleep(1)
 
 
+def _bearer(key: str | None) -> dict[str, str]:
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+def check_scoped_key(base_url: str, key: str) -> None:
+    """A key limited to one document: nothing else is searchable, listed or writable."""
+    if httpx.get(f"{base_url}/documents").status_code != 401:
+        raise SystemExit("the API answered without a key")
+    with httpx.Client(base_url=base_url, timeout=60, headers=_bearer(key)) as client:
+        body = {"query": "max.poll.interval.ms exceeded", "k": 20}
+        for flt in (None, {"doc_ids": ["kafka-consumer-groups"]}):
+            r = client.post("/search", json={**body, "filter": flt})
+            r.raise_for_status()
+            got = {h["doc_id"] for h in r.json()["hits"]}
+            if got != (set() if flt else {"bloom-filters"}):
+                raise SystemExit(f"scoped key saw {got} with filter {flt}")
+        if [d["id"] for d in client.get("/documents").json()["documents"]] != ["bloom-filters"]:
+            raise SystemExit("scoped key listed other documents")
+        if client.delete("/documents/bloom-filters").status_code != 403:
+            raise SystemExit("a reader key could delete a document")
+    print("scoped key ok")
+
+
 def main(base_url: str) -> None:
-    with httpx.Client(base_url=base_url, timeout=60) as client:
+    with httpx.Client(base_url=base_url, timeout=60, headers=_bearer(os.environ.get("RAG_API_KEY"))) as client:
         wait_ready(client)
         docs = [json.loads(line) for line in CORPUS.read_text().splitlines() if line.strip()]
         payload = {"documents": [{"id": d["_id"], "title": d["title"], "text": d["text"]} for d in docs]}
@@ -60,6 +87,9 @@ def main(base_url: str) -> None:
         print(f"filtered search -> {sorted(got)}")
         if not got or not got <= set(allowed):
             raise SystemExit(f"filter leaked documents: {got}")
+
+        if scoped := os.environ.get("RAG_SCOPED_KEY"):
+            check_scoped_key(base_url, scoped)
 
         # Streaming answers need ANTHROPIC_API_KEY; without it the endpoint must refuse cleanly.
         r = client.post("/answer/stream", json={"question": "what is a bloom filter?"})

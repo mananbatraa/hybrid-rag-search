@@ -125,6 +125,14 @@ jobs:
           docker compose restart api
           for i in $(seq 1 30); do curl -fs localhost:8000/healthz && break; sleep 2; done
           curl -fs localhost:8000/stats | tee /dev/stderr | python3 -c "import json,sys; s=json.load(sys.stdin); assert s['documents']==34 and s['vectors']==s['chunks']>0, s"
+      - name: API keys are enforced, and a scoped key stays in its scope
+        run: |
+          new_key() { docker compose exec -T api hybrid-rag create-key "$@" --file /data/keys.json; }
+          RAG_API_KEY=$(new_key smoke --role writer)
+          RAG_SCOPED_KEY=$(new_key scoped --filter doc_id=bloom-filters)
+          export RAG_API_KEY RAG_SCOPED_KEY
+          RAG_API_KEYS_FILE=/data/keys.json docker compose up -d --wait
+          uv run --with httpx python scripts/smoke_api.py http://localhost:8000
       - if: failure()
         run: docker compose logs
       - if: always()

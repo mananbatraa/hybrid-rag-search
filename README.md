@@ -15,7 +15,9 @@ pruning** (10-14x faster on a 100k-document corpus, results bit-identical to exh
 **query-adaptive fusion** can tilt each query toward BM25 or dense from its surface form.
 Ingest is **incremental**: unchanged documents are skipped by content hash and an edited document
 re-embeds only the chunks whose text changed (the rest reuse their stored vectors). Index saves are
-**crash-safe**, and vectors that do not match their text are detected on load and repaired. A dependency-free **browser demo** at `/`
+**crash-safe**, and vectors that do not match their text are detected on load and repaired.
+**API keys** can be limited to a set of documents, enforced before ranking, so a caller's searches and
+answers never draw on documents the key may not see. A dependency-free **browser demo** at `/`
 shows each hit's BM25 and dense ranks, and streams cited answers with clickable `[n]` markers.
 
 The BM25 index, chunkers, fusion, metrics and citation handling are implemented from scratch;
@@ -28,6 +30,7 @@ small protocols so every stage can be swapped and unit-tested without network ac
 - [Quick start](#quick-start)
 - [Demo page](#demo-page)
 - [HTTP API](#http-api)
+- [Access control](#access-control)
 - [Configuration](#configuration)
 - [Evaluation](#evaluation)
 - [Design decisions](#design-decisions)
@@ -137,6 +140,7 @@ package, no build step and no third-party scripts. It calls the same API as any 
   numbered cards first, then the answer text fills in; each `[n]` links to its card, a marker
   pointing past the sources is flagged while streaming, and the final `done` event lists the cited
   sections and any citations the server dropped. Without `ANTHROPIC_API_KEY` the button is disabled.
+- When the server requires an API key, the page asks for one and keeps it for the life of the tab.
 - `/?q=...` runs a search on load, so a result can be shared as a link.
 
 ![Demo page: hybrid search over the handbook, showing per-retriever ranks and section refs](docs/demo-search.png)
@@ -158,6 +162,7 @@ Interactive docs at `/docs`. Every response carries a `Server-Timing` header.
 | `POST` | `/answer` | Claude answer with citations (503 without credentials, 422 on refusal) |
 | `POST` | `/answer/stream` | The same answer as Server-Sent Events: `sources`, `delta`..., then `done` or `error` |
 | `GET` | `/stats` | Document, chunk, vector and vocabulary counts, documents with damaged vectors, active models, cache hit/miss counts, retrieval defaults (fusion, weights, depths) |
+| `GET` | `/healthz` | Liveness |
 
 `/search`, `/answer` and `/answer/stream` accept an optional `filter`:
 
@@ -201,7 +206,6 @@ data: {"answer": "...", "citations": [{"number": 1, "doc_id": "exponential-backo
 Citation markers in `delta` events are raw model output; the `done` event carries the validated
 answer (unknown citation numbers removed) with document spans. An `error` event after some deltas
 means the partial text must be discarded.
-| `GET` | `/healthz` | Liveness |
 
 ```bash
 curl -s localhost:8000/answer -H 'content-type: application/json' \
@@ -238,6 +242,47 @@ when the model cites two chunks of one long section, the reader sees one referen
 carry the same `ref` and `section`, plus `ranks: {"bm25": 3, "dense": 1}`, which shows which
 retriever found each hit. `hybrid-rag ask` prints `[1] idempotency-keys#protocol (Idempotency keys > Protocol)`.
 
+## Access control
+
+By default the API is open, which suits a laptop but not a shared server (the server logs a warning).
+Set `RAG_API_KEYS_FILE` and every route except `/healthz`, the static demo page and the API docs needs
+`Authorization: Bearer <key>`:
+
+```bash
+export RAG_API_KEYS_FILE=var/keys.json
+uv run hybrid-rag create-key ingest-job --role writer
+uv run hybrid-rag create-key support-bot --filter audience=public --filter audience=support
+uv run hybrid-rag serve        # keys are read at startup; restart after adding or removing one
+```
+
+`create-key` prints the key once; the file holds only its SHA-256.
+
+| Role | May |
+|---|---|
+| `writer` | do everything, including `POST /documents` and `DELETE /documents/{id}` |
+| `reader` | search, ask, list documents and read stats |
+
+A reader key can carry a **document filter** (the same syntax as request filters). It is AND-ed into
+every query inside each retriever, so for `support-bot` above:
+
+- documents outside the filter are never candidates, never reach the reranker or Claude, and do not
+  appear in `GET /documents`; `/stats` counts only visible documents and hides whole-index numbers;
+- a request `filter` can narrow the scope but not widen it;
+- a document with no `audience` metadata is hidden, so forgetting a label hides a document from the key
+  instead of exposing it.
+
+The key file is checked strictly at startup: an unknown field, an empty filter, a duplicate or a missing
+file stops the server. What keys do not cover: BM25 term statistics come from the whole index, so
+scores (not text) can hint at how common a word is in hidden documents; there is no rate limiting or
+TLS here (put a proxy in front); and the CLI reads the index directly, so it relies on file permissions.
+
+With Docker, create keys inside the container and restart with the setting:
+
+```bash
+docker compose exec -T api hybrid-rag create-key ingest-job --role writer --file /data/keys.json
+RAG_API_KEYS_FILE=/data/keys.json docker compose up -d --wait
+```
+
 ## Configuration
 
 Environment variables (or `.env`), all prefixed `RAG_`:
@@ -258,6 +303,7 @@ Environment variables (or `.env`), all prefixed `RAG_`:
 | `RAG_CACHE_SIZE` | `256` | LRU entries of search results (per process); `0` disables |
 | `RAG_ANTHROPIC_MODEL` | `claude-opus-5-5` | model for answers and the faithfulness judge |
 | `RAG_ANSWER_EFFORT` | `medium` | `low` ... `max` |
+| `RAG_API_KEYS_FILE` | unset | JSON file of API keys (see [Access control](#access-control)); unset leaves the API open |
 | `RAG_INDEX_DIR` / `RAG_PERSIST` | `./var/index` / `true` | where chunks (and in-memory vectors) are saved |
 
 ## Evaluation
@@ -641,6 +687,13 @@ every document (new ids, same text), which reuses all 148 vectors and embeds not
   generates random filters and checks that the in-memory store, Qdrant and the reference predicate
   select exactly the same chunks. Post-filtering the fused top-k would silently return fewer than
   `k` results for selective filters, which a test also pins down.
+- **Permissions are a pre-filter too.** A key's document filter joins the request filter before
+  retrieval. Checking permissions on the fused results would return too few hits and, for `/answer`,
+  risk hidden text reaching the model. Conditions on the same key stay separate instead of being merged
+  (a property test checks that the result is exactly the intersection), and the combined filter is part
+  of the cache key, so keys never share cached results they should not. Each hit is checked once more
+  against the chunk being returned, because Qdrant may briefly hold a document's old metadata. Only
+  readers can be limited: a limited writer could still probe or overwrite hidden ids.
 - **Streaming keeps citation validation.** Deltas are forwarded as they arrive, but citations are
   parsed and validated on the complete text and sent in the final `done` event, so clients get low
   time-to-first-token without trusting unvalidated `[n]` markers. With server-side fallbacks, a
@@ -656,8 +709,8 @@ every document (new ids, same text), which reuses all 148 vectors and embeds not
 ## Testing
 
 ```bash
-uv run pytest -q                       # 336 tests, offline (3 more need Qdrant or model downloads)
-uv run playwright install chromium     # once, for the demo page's browser tests (part of the 336)
+uv run pytest -q                       # 383 tests, offline (3 more need Qdrant or model downloads)
+uv run playwright install chromium     # once, for the demo page's browser tests (part of the 383)
 uv run ruff check src tests scripts && uv run ruff format --check src tests scripts
 uv run mypy                            # strict
 RAG_TEST_QDRANT_URL=http://localhost:6333 uv run pytest tests/test_vector_stores.py
@@ -669,7 +722,7 @@ real-model tests and benchmarks (handbook and SciFact), and a Docker Compose smo
 the handbook through the API, checks the top section (`doc#anchor`) for three queries and a
 metadata-filtered search against Qdrant, the demo page and `GET /documents`,
 deletes a document and verifies the index
-survives an API restart.
+survives an API restart, then turns API keys on and checks that a scoped key stays in its scope.
 
 ## Project layout
 
@@ -681,7 +734,7 @@ src/hybrid_rag/
   generation/    llm.py (Claude, streaming), answer.py (prompt, citation parsing, answer events)
   eval/          metrics.py, dataset.py (BEIR), passages.py (section-level qrels),
                  retrieval.py (+ per-query comparison), latency.py (cache), faithfulness.py
-  api/           app.py, schemas.py, static/index.html (demo page)
+  api/           app.py, auth.py (API keys and their document scope), schemas.py, static/index.html (demo page)
   markdown.py    heading parser + GitHub-style anchors (chunking and passage eval)
   embeddings.py  index.py  service.py  config.py  cli.py
 data/handbook/   labeled evaluation set (docs/, corpus.jsonl, queries.jsonl, qrels/)
