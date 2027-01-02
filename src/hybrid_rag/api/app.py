@@ -15,6 +15,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
+from hybrid_rag.api.auth import Caller, Keyring, Writer
 from hybrid_rag.api.schemas import (
     AnswerRequest,
     AnswerResponse,
@@ -33,7 +34,9 @@ from hybrid_rag.api.schemas import (
 )
 from hybrid_rag.generation.answer import AnswerEvent, DeltaEvent, DoneEvent, SourcesEvent
 from hybrid_rag.generation.llm import LLMError, LLMRefusal
+from hybrid_rag.index import DocumentSummary
 from hybrid_rag.models import Document
+from hybrid_rag.retrieval.filters import MetadataFilter
 from hybrid_rag.retrieval.hybrid import RetrievalConfig
 from hybrid_rag.service import RagService, build_service
 
@@ -54,6 +57,16 @@ def _config(service: RagService, opts: RetrievalOptions) -> RetrievalConfig:
     return service.retriever.config.with_overrides(
         mode=opts.mode, fusion=opts.fusion, rerank=opts.rerank, adaptive=opts.adaptive
     )
+
+
+def _visible_documents(service: RagService, scope: MetadataFilter | None) -> list[DocumentSummary]:
+    docs = service.index.documents()
+    return docs if scope is None else [d for d in docs if scope.matches(d.id, d.metadata)]
+
+
+def _load_keyring(service: RagService) -> Keyring | None:
+    path = service.settings.api_keys_file
+    return Keyring.load(path) if path is not None else None
 
 
 def sse(event: str, data: object) -> str:
@@ -94,7 +107,11 @@ def create_app(service: RagService | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if getattr(app.state, "service", None) is None:
-            app.state.service = await run_in_threadpool(build_service)
+            svc = await run_in_threadpool(build_service)
+            app.state.keyring = _load_keyring(svc)
+            app.state.service = svc
+        if app.state.keyring is None:
+            log.warning("RAG_API_KEYS_FILE is not set: anyone who can reach this API can read and change the index")
         yield
 
     app = FastAPI(
@@ -104,6 +121,7 @@ def create_app(service: RagService | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.service = service
+    app.state.keyring = _load_keyring(service) if service is not None else None
 
     @app.middleware("http")
     async def timing(request: Request, call_next):  # type: ignore[no-untyped-def]
@@ -121,21 +139,25 @@ def create_app(service: RagService | None = None) -> FastAPI:
         return {"status": "ok"}
 
     @app.get("/stats", response_model=StatsResponse)
-    def stats(svc: Service) -> StatsResponse:
+    def stats(svc: Service, caller: Caller) -> StatsResponse:
         reranker = svc.retriever.reranker
         cfg = svc.retriever.config
+        # A scoped key learns nothing about the size or use of the rest of the index.
+        whole = caller.scope is None
+        visible = [] if whole else _visible_documents(svc, caller.scope)
+        cache = svc.retriever.cache if whole else None
         return StatsResponse(
-            documents=svc.index.document_count,
-            chunks=svc.index.chunk_count,
-            vectors=svc.index.vectors.count(),
-            damaged_documents=len(svc.index.damaged_documents),
-            vocabulary=svc.index.bm25.vocabulary_size,
+            documents=svc.index.document_count if whole else len(visible),
+            chunks=svc.index.chunk_count if whole else sum(d.chunks for d in visible),
+            vectors=svc.index.vectors.count() if whole else None,
+            damaged_documents=len(svc.index.damaged_documents) if whole else None,
+            vocabulary=svc.index.bm25.vocabulary_size if whole else None,
             embedder=svc.index.embedder.name,
             chunker=svc.index.chunker.name,
             reranker=reranker.name if reranker else None,
             answering=svc.generator is not None,
             cache=CacheStats(size=len(cache), maxsize=cache.maxsize, hits=cache.hits, misses=cache.misses)
-            if (cache := svc.retriever.cache) is not None
+            if cache is not None
             else None,
             retrieval=RetrievalDefaults(
                 mode=cfg.mode,
@@ -151,7 +173,7 @@ def create_app(service: RagService | None = None) -> FastAPI:
         )
 
     @app.post("/documents", response_model=IngestResponse)
-    def ingest(body: IngestRequest, svc: Service) -> IngestResponse:
+    def ingest(body: IngestRequest, svc: Service, caller: Writer) -> IngestResponse:
         try:
             result = svc.index.ingest(
                 (Document(id=d.id, text=d.text, title=d.title, metadata=d.metadata) for d in body.documents),
@@ -161,6 +183,7 @@ def create_app(service: RagService | None = None) -> FastAPI:
             raise HTTPException(422, str(exc)) from exc
         if result.unchanged < result.documents:
             svc.persist()
+        log.info("%s ingested %d documents (%d unchanged)", caller.name, result.documents, result.unchanged)
         return IngestResponse(
             documents=result.documents,
             chunks=result.chunks,
@@ -173,11 +196,12 @@ def create_app(service: RagService | None = None) -> FastAPI:
     @app.get("/documents", response_model=DocumentList)
     def list_documents(
         svc: Service,
+        caller: Caller,
         limit: Annotated[int, Query(ge=1, le=1000)] = 100,
         offset: Annotated[int, Query(ge=0)] = 0,
     ) -> DocumentList:
         """Indexed documents sorted by id, with their section refs (usable as citation targets)."""
-        docs = svc.index.documents()
+        docs = _visible_documents(svc, caller.scope)
         return DocumentList(
             total=len(docs),
             documents=[
@@ -187,15 +211,16 @@ def create_app(service: RagService | None = None) -> FastAPI:
         )
 
     @app.delete("/documents/{doc_id:path}", status_code=204)
-    def delete_document(doc_id: str, svc: Service) -> None:
+    def delete_document(doc_id: str, svc: Service, caller: Writer) -> None:
         if not svc.index.delete([doc_id]):
             raise HTTPException(404, f"document {doc_id!r} not found")
         svc.persist()
+        log.info("%s deleted document %r", caller.name, doc_id)
 
     @app.post("/search", response_model=SearchResponse)
-    def search(body: SearchRequest, svc: Service) -> SearchResponse:
+    def search(body: SearchRequest, svc: Service, caller: Caller) -> SearchResponse:
         cfg = _config(svc, body)
-        hits = svc.search(body.query, body.k or svc.settings.default_k, cfg, body.metadata_filter())
+        hits = svc.search(body.query, body.k or svc.settings.default_k, cfg, caller.restrict(body.metadata_filter()))
         routed = svc.retriever.route(body.query, cfg)
         return SearchResponse(
             query=body.query,
@@ -205,12 +230,12 @@ def create_app(service: RagService | None = None) -> FastAPI:
         )
 
     @app.post("/answer", response_model=AnswerResponse)
-    def answer(body: AnswerRequest, svc: Service) -> AnswerResponse:
+    def answer(body: AnswerRequest, svc: Service, caller: Caller) -> AnswerResponse:
         if svc.generator is None:
             raise HTTPException(503, "answer generation is not configured (set ANTHROPIC_API_KEY)")
         cfg = _config(svc, body)
         try:
-            result = svc.answer(body.question, body.k, cfg, body.metadata_filter())
+            result = svc.answer(body.question, body.k, cfg, caller.restrict(body.metadata_filter()))
         except LLMRefusal as exc:
             raise HTTPException(422, str(exc)) from exc
         except LLMError as exc:
@@ -223,7 +248,7 @@ def create_app(service: RagService | None = None) -> FastAPI:
         response_class=StreamingResponse,
         responses={200: {"content": {"text/event-stream": {}}, "description": "Server-Sent Events"}},
     )
-    def answer_stream(body: AnswerRequest, svc: Service) -> StreamingResponse:
+    def answer_stream(body: AnswerRequest, svc: Service, caller: Caller) -> StreamingResponse:
         """Stream a cited answer as Server-Sent Events.
 
         Events: ``sources`` (the numbered hits), ``delta`` (``{"text"}``, repeated),
@@ -232,7 +257,7 @@ def create_app(service: RagService | None = None) -> FastAPI:
         if svc.generator is None:
             raise HTTPException(503, "answer generation is not configured (set ANTHROPIC_API_KEY)")
         cfg = _config(svc, body)
-        events = svc.stream_answer(body.question, body.k, cfg, body.metadata_filter())
+        events = svc.stream_answer(body.question, body.k, cfg, caller.restrict(body.metadata_filter()))
         return StreamingResponse(
             answer_event_stream(events),
             media_type="text/event-stream",

@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from hybrid_rag.generation.llm import DEFAULT_MODEL
@@ -58,7 +58,16 @@ class Settings(BaseSettings):
     answer_context_chunks: int = Field(default=6, gt=0, le=50)
     answer_max_tokens: int = Field(default=4096, gt=0)
 
+    api_keys_file: Path | None = None
+    """JSON file of API keys (``hybrid_rag.api.auth``). Unset: the HTTP API is open to anyone
+    who can reach it."""
+
     log_level: str = "INFO"
+
+    @field_validator("api_keys_file", mode="before")
+    @classmethod
+    def _blank_is_unset(cls, value: object) -> object:
+        return None if value == "" else value  # docker compose passes unset variables as ""
 
     @model_validator(mode="after")
     def _some_weight(self) -> Settings:

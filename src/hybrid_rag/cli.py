@@ -1,4 +1,4 @@
-"""Command line interface: ``hybrid-rag {ingest,repair,search,ask,eval,serve}``."""
+"""Command line interface: ``hybrid-rag {ingest,repair,search,ask,eval,create-key,serve}``."""
 
 from __future__ import annotations
 
@@ -265,6 +265,25 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_create_key(args: argparse.Namespace) -> int:
+    from hybrid_rag.api.auth import Role, create_key
+
+    path = args.file or Settings().api_keys_file
+    if path is None:
+        print("error: pass --file or set RAG_API_KEYS_FILE", file=sys.stderr)
+        return 2
+    try:
+        scope = parse_cli_filter(args.filter)
+        key = create_key(path, args.name, Role(args.role), scope.to_dict() if scope is not None else None)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"added {args.name!r} ({args.role}) to {path}; restart the server to load it", file=sys.stderr)
+    print("this key is shown only once:", file=sys.stderr)
+    print(key)
+    return 0
+
+
 _FILTER_HELP = "metadata filter, repeatable: team=eng (repeat a key to OR values), year>=2024, doc_id=x"
 
 
@@ -320,6 +339,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--faithfulness", type=int, default=0, metavar="N", help="judge N answers with Claude")
     s.add_argument("--out", help="write <out>.md and <out>.json")
     s.set_defaults(func=_cmd_eval)
+
+    s = sub.add_parser("create-key", help="create an HTTP API key and print it once")
+    s.add_argument("name", help="who the key is for (shown in logs)")
+    s.add_argument("--role", choices=["reader", "writer"], default="reader")
+    s.add_argument(
+        "--filter", action="append", default=[], metavar="COND", help="documents a reader key may see; " + _FILTER_HELP
+    )
+    s.add_argument("--file", type=Path, help="key file (default: RAG_API_KEYS_FILE)")
+    s.set_defaults(func=_cmd_create_key)
 
     s = sub.add_parser("serve", help="run the HTTP API")
     s.add_argument("--host", default="127.0.0.1")

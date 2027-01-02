@@ -133,6 +133,25 @@ class MetadataFilter:
         return out
 
 
+def combine(a: MetadataFilter | None, b: MetadataFilter | None) -> MetadataFilter | None:
+    """A filter matching exactly what both ``a`` and ``b`` match (``None`` matches everything).
+
+    Conditions on the same key are kept side by side, never merged, so neither filter can
+    widen the other.
+    """
+    if a is None or b is None:
+        return b if a is None else a
+    if a.doc_ids is None or b.doc_ids is None:
+        doc_ids = b.doc_ids if a.doc_ids is None else a.doc_ids
+    else:
+        doc_ids = a.doc_ids & b.doc_ids
+    return MetadataFilter(
+        doc_ids=doc_ids,
+        equals=tuple(dict.fromkeys(a.equals + b.equals)),
+        ranges=tuple(dict.fromkeys(a.ranges + b.ranges)),
+    )
+
+
 def _check_scalar(key: str, value: object) -> Scalar:
     if isinstance(value, str | int | bool) and not isinstance(value, float):
         return value

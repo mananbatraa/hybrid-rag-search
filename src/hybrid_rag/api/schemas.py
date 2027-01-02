@@ -256,10 +256,11 @@ class RetrievalDefaults(BaseModel):
 class StatsResponse(BaseModel):
     documents: int
     chunks: int
-    vectors: int
-    damaged_documents: int = 0
-    """Documents whose vectors failed the check on load (``hybrid-rag repair`` rewrites them)."""
-    vocabulary: int
+    vectors: int | None = Field(description="null for a key that sees only some documents")
+    damaged_documents: int | None = 0
+    """Documents whose vectors failed the check on load (``hybrid-rag repair`` rewrites them).
+    Like the other whole-index numbers, null for a key that sees only some documents."""
+    vocabulary: int | None
     embedder: str
     chunker: str
     reranker: str | None

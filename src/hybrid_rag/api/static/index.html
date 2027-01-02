@@ -23,7 +23,7 @@
   main { max-width: 1100px; margin: 0 auto; padding: 8px 24px 40px; }
   form { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; display: grid; gap: 10px; }
   .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
-  input[type=text], input[type=search], select, input[type=number] {
+  input[type=text], input[type=password], input[type=search], select, input[type=number] {
     font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 7px 9px;
   }
   #query { flex: 1 1 420px; }
@@ -84,6 +84,10 @@
       <label title="tilt fusion per query: identifiers toward BM25, natural language toward dense"><input id="adaptive" type="checkbox"> adaptive</label>
       <input id="filter" type="text" placeholder="filter, e.g. team=platform year>=2024 doc_id=raft" aria-label="Filter">
     </div>
+    <div id="key-row" class="row hidden">
+      <input id="api-key" type="password" placeholder="API key" aria-label="API key" autocomplete="off">
+      <button id="key-btn" type="button" class="secondary">Use key</button>
+    </div>
   </form>
   <div id="status" role="status"></div>
   <div id="layout" class="layout">
@@ -143,6 +147,17 @@ function parseFilter(text) {
     }
   }
   return out;
+}
+
+/** fetch with the saved API key. A 401 shows the key field. The key lasts as long as the tab. */
+async function api(path, body) {
+  const headers = {};
+  const key = sessionStorage.getItem("rag-api-key");
+  if (key) headers.Authorization = `Bearer ${key}`;
+  if (body) headers["Content-Type"] = "application/json";
+  const res = await fetch(path, body ? { method: "POST", headers, body: JSON.stringify(body) } : { headers });
+  if (res.status === 401) $("key-row").classList.remove("hidden");
+  return res;
 }
 
 function options() {
@@ -248,7 +263,7 @@ async function search() {
   $("layout").classList.remove("with-answer");
   const t0 = performance.now();
   try {
-    const res = await fetch("/search", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const res = await api("/search", body);
     if (!res.ok) throw new Error(await apiError(res));
     const data = await res.json();
     const route = data.route ? `, ${data.route.route} route: bm25 ×${data.route.weights.bm25}, dense ×${data.route.weights.dense}` : "";
@@ -296,7 +311,7 @@ async function ask() {
   const t0 = performance.now();
   let text = "", finished = false, sourceNumbers = new Set();
   try {
-    const res = await fetch("/answer/stream", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const res = await api("/answer/stream", body);
     if (!res.ok) throw new Error(await apiError(res));
     await readSSE(res, (name, data) => {
       if (name === "sources") {
@@ -326,7 +341,7 @@ async function ask() {
 
 async function loadStats() {
   try {
-    const res = await fetch("/stats");
+    const res = await api("/stats");
     if (!res.ok) throw new Error(await apiError(res));
     const s = await res.json();
     capabilities = s;
@@ -345,6 +360,16 @@ async function loadStats() {
 
 $("search-form").addEventListener("submit", (ev) => { ev.preventDefault(); search(); });
 $("ask-btn").addEventListener("click", ask);
+function useKey() {
+  const key = $("api-key").value.trim();
+  if (!key) return;
+  sessionStorage.setItem("rag-api-key", key);
+  $("api-key").value = "";
+  $("key-row").classList.add("hidden");
+  loadStats();
+}
+$("key-btn").addEventListener("click", useKey);
+$("api-key").addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); useKey(); } });
 const initial = new URLSearchParams(location.search).get("q");
 loadStats().then(() => { if (initial) { $("query").value = initial; search(); } });
 </script>

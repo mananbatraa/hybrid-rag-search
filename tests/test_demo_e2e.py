@@ -19,6 +19,7 @@ import uvicorn
 from playwright.sync_api import Browser, Page, expect, sync_playwright
 
 from hybrid_rag.api.app import create_app
+from hybrid_rag.api.auth import Keyring, Role, create_key
 from hybrid_rag.config import Settings
 from hybrid_rag.generation.answer import AnswerGenerator
 from hybrid_rag.generation.llm import LLMError, LLMResponse, LLMStreamEvent
@@ -224,3 +225,36 @@ def test_query_string_runs_a_search(browser: Browser, base_url: str) -> None:
     expect(pg.locator("#query")).to_have_value("outbox relay")
     expect(pg.locator("#hits li.hit").first).to_have_attribute("data-ref", "outbox")
     context.close()
+
+
+def test_asks_for_an_api_key_when_the_server_needs_one(page: Page, service: RagService, tmp_path: Path) -> None:
+    path = tmp_path / "keys.json"
+    key = create_key(path, "demo", Role.READER, {"doc_ids": ["raft"]})
+    app = create_app(service)
+    port = _free_port()
+    app.state.keyring = Keyring.load(path)
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(0.02)
+        page.goto(f"http://127.0.0.1:{port}/")
+        expect(page.locator("#stats")).to_contain_text("missing API key")
+        page.get_by_label("API key").fill("rag_wrong")
+        page.get_by_role("button", name="Use key").click()
+        expect(page.locator("#stats")).to_contain_text("invalid API key")
+        page.get_by_label("API key").fill(key)
+        page.get_by_label("API key").press("Enter")
+        expect(page.locator("#stats")).to_contain_text("1 documents")
+        expect(page.get_by_label("API key")).to_be_hidden()
+        page.get_by_label("Query").fill("outbox relay broker leader")
+        page.get_by_role("button", name="Search").click()
+        expect(page.locator(".hit").first).to_be_visible()
+        assert all(r.startswith("raft") for r in page.locator(".hit").evaluate_all("n => n.map(e => e.dataset.ref)"))
+        page.get_by_role("button", name="Ask").click()
+        expect(page.locator("#status")).to_contain_text("Answered in")
+    finally:
+        server.should_exit = True
+        thread.join(5)

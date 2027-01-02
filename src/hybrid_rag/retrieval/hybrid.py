@@ -184,6 +184,10 @@ class HybridRetriever:
             chunk = self.index.get(cid)
             if chunk is None:  # deleted between stages
                 continue
+            # A store can still hold an older copy of a document's metadata (a concurrent write, or
+            # a crash before its update), so check the filter against the text being returned.
+            if flt is not None and not flt.matches(chunk.doc_id, chunk.metadata):
+                continue
             hits.append(SearchHit(chunk=chunk, score=score, ranks={n: r[cid] for n, r in ranks.items() if cid in r}))
 
         if cfg.rerank and self.reranker is not None and hits:
